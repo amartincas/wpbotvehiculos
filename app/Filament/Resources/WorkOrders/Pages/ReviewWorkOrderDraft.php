@@ -1,0 +1,116 @@
+<?php
+
+namespace App\Filament\Resources\WorkOrders\Pages;
+
+use App\Filament\Resources\WorkOrderResource;
+use App\Models\WorkOrderDraft;
+use App\Services\Workshop\DraftDecision;
+use App\Services\Workshop\WorkOrderActor;
+use App\Services\Workshop\WorkOrderDraftService;
+use App\Services\Workshop\WorkOrderException;
+use Filament\Actions\Action;
+use Filament\Notifications\Notification;
+use Filament\Resources\Pages\Page;
+use Illuminate\Support\Facades\Auth;
+
+/**
+ * Vista previa de una propuesta (panel interno) y decisión explícita:
+ * aprobar (solo registra la orden), corregir o cancelar. La página
+ * guarda la versión que mostró: si la propuesta cambió, no se aprueba.
+ */
+class ReviewWorkOrderDraft extends Page
+{
+    protected static string $resource = WorkOrderResource::class;
+
+    protected string $view = 'filament.resources.work-orders.review-draft';
+
+    protected static ?string $title = 'Vista previa de la orden';
+
+    public int $draftId;
+
+    public int $version;
+
+    public function mount(int|string $draft): void
+    {
+        // BelongsToStore: un usuario de taller solo ve propuestas de su taller.
+        $model = WorkOrderDraft::query()->findOrFail($draft);
+        $this->draftId = $model->id;
+        $this->version = $model->version;
+    }
+
+    public function getDraft(): WorkOrderDraft
+    {
+        return WorkOrderDraft::query()->findOrFail($this->draftId);
+    }
+
+    public function getPreview(): string
+    {
+        return app(WorkOrderDraftService::class)->previewText($this->getDraft());
+    }
+
+    protected function getHeaderActions(): array
+    {
+        // Solo propuestas creadas en el panel (las de WhatsApp las decide su mecánico).
+        $open = fn () => $this->getDraft()->isActive() && $this->getDraft()->status === WorkOrderDraft::PROPOSED && $this->getDraft()->channel === \App\Models\WorkOrder::SOURCE_PANEL;
+
+        return [
+            Action::make('approve')
+                ->label('Aprobar')
+                ->color('success')
+                ->requiresConfirmation()
+                ->modalDescription('Se registra la orden. El informe NO se envía: su autorización y envío son acciones posteriores.')
+                ->visible($open)
+                ->action(fn () => $this->approve()),
+            Action::make('correct')
+                ->label('Corregir')
+                ->color('gray')
+                ->visible($open)
+                ->url(fn () => WorkOrderResource::getUrl('create', ['draft' => $this->draftId])),
+            Action::make('reject')
+                ->label('Cancelar propuesta')
+                ->color('danger')
+                ->requiresConfirmation()
+                ->visible(fn () => $this->getDraft()->isActive() && $this->getDraft()->channel === \App\Models\WorkOrder::SOURCE_PANEL)
+                ->action(function () {
+                    $this->run(fn ($service, $draft, $actor) => $service->reject($draft, $this->version, $actor));
+                    Notification::make()->title('Propuesta cancelada. No se registró ninguna orden.')->send();
+                    $this->redirect(WorkOrderResource::getUrl('index'));
+                }),
+        ];
+    }
+
+    private function approve(): void
+    {
+        $decision = $this->run(fn ($service, $draft, $actor) => $service->approve($draft, $this->version, $actor));
+
+        if (!$decision) {
+            return;
+        }
+
+        Notification::make()
+            ->title($decision->code === DraftDecision::ALREADY_APPROVED ? 'Esta propuesta ya estaba registrada' : "Orden #{$decision->order->id} registrada")
+            ->body($decision->report?->message())
+            ->success()
+            ->send();
+
+        $this->redirect(WorkOrderResource::getUrl('view', ['record' => $decision->order]));
+    }
+
+    private function run(\Closure $callback): ?DraftDecision
+    {
+        $draft = $this->getDraft();
+
+        try {
+            return $callback(app(WorkOrderDraftService::class), $draft, WorkOrderActor::panel($draft->store, Auth::user()));
+        } catch (WorkOrderException $e) {
+            if ($e->errorCode === 'stale_version') {
+                // Se muestra la versión vigente; hay que aprobarla de nuevo.
+                $this->version = $this->getDraft()->version;
+            }
+
+            Notification::make()->title($e->getMessage())->danger()->send();
+
+            return null;
+        }
+    }
+}

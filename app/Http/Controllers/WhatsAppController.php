@@ -1,0 +1,359 @@
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Jobs\ProcessWhatsAppMessage;
+use App\Models\Store;
+use App\Models\StoreManager;
+use App\Models\User;
+use App\Models\WhatsAppMessage;
+use App\Models\WhatsAppSession;
+use App\Services\WhatsAppService;
+use App\Services\WhatsAppStatusTracker;
+use App\Support\LogContext;
+use App\Support\Phone;
+use Illuminate\Http\Request;
+use Illuminate\Http\Response;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Log;
+
+class WhatsAppController extends Controller
+{
+    /**
+     * Handle Meta WhatsApp webhook verification challenge.
+     * GET /api/whatsapp/webhook
+     *
+     * El verify token es GLOBAL (uno por Meta App), no por store.
+     * PHP convierte hub.mode → hub_mode en el query string.
+     */
+    public function verify(Request $request)
+    {
+        $expectedToken = (string) config('services.whatsapp.verify_token');
+
+        $mode = $request->input('hub_mode');
+        $challenge = $request->input('hub_challenge');
+        $verifyToken = (string) $request->input('hub_verify_token');
+
+        if ($mode === 'subscribe' && $expectedToken !== '' && hash_equals($expectedToken, $verifyToken)) {
+            // IMPORTANTE: Retornar solo el challenge como texto plano
+            return response($challenge, 200)
+                    ->header('Content-Type', 'text/plain');
+        }
+
+        Log::warning('WhatsApp webhook verification failed', ['mode' => $mode]);
+        return response('Forbidden', 403);
+    }
+
+
+    /**
+     * Handle incoming WhatsApp events from Meta webhook.
+     * POST /api/whatsapp/webhook  (firma validada por VerifyMetaSignature)
+     *
+     * Número CENTRAL: el webhook resuelve la plataforma, no un taller. Solo
+     * se procesan los `change` cuyo value.metadata.phone_number_id es el
+     * número central configurado; el contexto (taller, propietario o sin
+     * registro) lo resuelve el job por teléfono. Un mismo POST puede traer
+     * varios entries/changes/messages.
+     *
+     * Siempre responde 200 a Meta para que no reintente indefinidamente.
+     */
+    public function handle(Request $request): Response
+    {
+        $payload = $request->json()->all();
+        $platformPhoneId = (string) config('services.whatsapp.phone_number_id');
+
+        foreach (($payload['entry'] ?? []) as $entry) {
+            foreach (($entry['changes'] ?? []) as $change) {
+                $value = $change['value'] ?? [];
+                $phoneNumberId = (string) ($value['metadata']['phone_number_id'] ?? '');
+
+                if ($platformPhoneId === '' || $phoneNumberId !== $platformPhoneId) {
+                    Log::info('WhatsApp webhook: phone_number_id distinto del número central, evento ignorado', [
+                        'phone_number_id' => $phoneNumberId ?: null,
+                        'platform_configured' => $platformPhoneId !== '',
+                    ]);
+                    continue;
+                }
+
+                if (!empty($value['statuses'])) {
+                    $this->processStatuses($value['statuses']);
+                }
+
+                foreach (($value['messages'] ?? []) as $message) {
+                    try {
+                        $this->processMessage($message);
+                    } catch (\Throwable $e) {
+                        // Un mensaje defectuoso no debe tumbar el resto del lote
+                        // ni provocar reintentos de Meta (el WAMID ya quedó
+                        // marcado como procesado).
+                        Log::error('WhatsApp webhook: error procesando mensaje', [
+                            'message_id' => $message['id'] ?? null,
+                            ...LogContext::exception($e),
+                        ]);
+                    }
+                }
+            }
+        }
+
+        return response('EVENT_RECEIVED', 200);
+    }
+
+    /** Actualiza el estado de entrega de los mensajes salientes del número central. */
+    private function processStatuses(array $statuses): void
+    {
+        foreach ($statuses as $statusEvent) {
+            $wamid = $statusEvent['id'] ?? null;
+            $status = $statusEvent['status'] ?? null;
+
+            if (!$wamid || !$status) {
+                continue;
+            }
+
+            WhatsAppStatusTracker::setStatusForWamid($wamid, $status);
+            // Informes de órdenes de trabajo: el resultado queda en su intento de envío.
+            \App\Services\Workshop\WorkOrderReportService::applyDeliveryStatus($wamid, $status, $statusEvent['errors'] ?? null);
+
+            $trackedMessage = WhatsAppMessage::where('wamid', $wamid)->first();
+
+            if ($status === 'failed' && !empty($statusEvent['errors'])) {
+                Log::warning('WhatsApp status event: message FAILED', [
+                    'wamid' => $wamid,
+                    'status' => $status,
+                    'errors' => LogContext::metaErrors($statusEvent['errors']),
+                ]);
+
+                if ($trackedMessage && $trackedMessage->delivery_status !== 'failed') {
+                    $trackedMessage->update([
+                        'delivery_status' => 'failed',
+                        'delivery_error' => json_encode($statusEvent['errors']),
+                    ]);
+
+                    $this->alertSuperAdminsOfDeliveryFailure($trackedMessage, $statusEvent['errors']);
+                }
+            } else {
+                Log::info('WhatsApp status event processed', [
+                    'wamid' => $wamid,
+                    'status' => $status,
+                ]);
+
+                $trackedMessage?->update(['delivery_status' => $status]);
+            }
+        }
+    }
+
+    /** Procesa un mensaje entrante al número central. */
+    private function processMessage(array $message): void
+    {
+        $phoneId = $message['id'] ?? null; // WAMID único de Meta
+
+        // Idempotencia: Cache::add() es atómico; un reintento de Meta (o dos
+        // entregas casi simultáneas del mismo WAMID) no dispara el job dos veces.
+        if ($phoneId && !Cache::add("whatsapp_msg_processed:{$phoneId}", true, now()->addMinutes(10))) {
+            Log::warning('WhatsApp Webhook: Reintento de Meta detectado e ignorado.', ['message_id' => $phoneId]);
+            return;
+        }
+
+        $type = $message['type'] ?? null;
+        $fromPhone = Phone::normalize($message['from'] ?? null);
+
+        // Solo metadatos: nunca el payload, el texto, el remitente ni el referral.
+        Log::info('INCOMING_MESSAGE: Mensaje recibido', [
+            'message_id'   => $phoneId,
+            'type'         => $type,
+            'text_length'  => mb_strlen((string) ($message['text']['body'] ?? '')),
+            'has_referral' => isset($message['referral']),
+        ]);
+
+        if ($fromPhone === '') {
+            return;
+        }
+
+        // Cualquier mensaje entrante abre la ventana de 24 h del teléfono con
+        // el número central (texto libre permitido). Índice único: webhooks
+        // simultáneos no duplican la sesión.
+        WhatsAppSession::touchInbound($fromPhone);
+
+        // SUPERADMIN: comando STORE (estado, nombre y encargado de un taller).
+        if ($type === 'text') {
+            $textBody = $message['text']['body'] ?? null;
+
+            if ($textBody && ($storeUpdate = $this->parseStoreCommand($textBody))
+                && User::where('whatsapp', $fromPhone)->where('is_super_admin', true)->exists()) {
+                $this->handleStoreCommand($fromPhone, $storeUpdate);
+                return;
+            }
+        }
+
+        // Tipos procesados por el job: text, audio/voice, respuestas
+        // interactivas (botones/listas) y botones de plantilla. Ubicación,
+        // imagen, documento, etc. aún no tienen flujo: se registran y no se procesan.
+        $body = null;
+        $mediaId = null;
+        $replyId = null;
+
+        switch ($type) {
+            case 'text':
+                $body = $message['text']['body'] ?? null;
+                break;
+
+            case 'audio':
+            case 'voice':
+                // Body vacío: el job transcribe.
+                $mediaId = $message[$type]['id'] ?? null;
+                break;
+
+            case 'interactive':
+                $reply = $message['interactive']['button_reply'] ?? $message['interactive']['list_reply'] ?? null;
+                $replyId = isset($reply['id']) ? (string) $reply['id'] : null;
+                $body = $reply['title'] ?? null;
+                break;
+
+            case 'button':
+                // Botón de respuesta rápida de una plantilla.
+                $replyId = isset($message['button']['payload']) ? (string) $message['button']['payload'] : null;
+                $body = $message['button']['text'] ?? null;
+                break;
+
+            case 'location':
+                Log::info('LOCATION_RECEIVED: ubicación recibida (sin flujo asociado)', [
+                    'message_id'      => $phoneId,
+                    'has_coordinates' => isset($message['location']['latitude'], $message['location']['longitude']),
+                    'has_address'     => filled($message['location']['address'] ?? null),
+                ]);
+                return;
+
+            default:
+                Log::info('UNSUPPORTED_MESSAGE_TYPE: mensaje no procesado', ['message_id' => $phoneId, 'type' => $type]);
+                return;
+        }
+
+        if (blank($body) && !$mediaId && !$replyId) {
+            return;
+        }
+
+        ProcessWhatsAppMessage::dispatch($fromPhone, $body, $phoneId, $type, $mediaId, $replyId);
+
+        Log::info('WhatsApp message queued for processing', ['message_id' => $phoneId, 'type' => $type]);
+    }
+
+    /**
+     * Notifica por WhatsApp a los superadmins cuando Meta reporta que un
+     * mensaje saliente NO se pudo entregar. Solo la primera vez que ese
+     * wamid se marca como fallido.
+     */
+    private function alertSuperAdminsOfDeliveryFailure(WhatsAppMessage $message, array $errors): void
+    {
+        $superAdmins = User::where('is_super_admin', true)
+            ->whereNotNull('whatsapp')
+            ->get();
+
+        if ($superAdmins->isEmpty()) {
+            return;
+        }
+
+        $reason = $errors[0]['title'] ?? $errors[0]['message'] ?? 'Motivo desconocido';
+        $preview = mb_strimwidth($message->content ?? '', 0, 100, '…');
+
+        $alertText = "⚠️ *Mensaje de WhatsApp NO entregado*\n"
+            . 'Contexto: ' . ($message->context_key ?? 'sin contexto') . "\n"
+            . "Para: {$message->customer_phone}\n"
+            . "Contenido: \"{$preview}\"\n"
+            . "Motivo (Meta): {$reason}";
+
+        foreach ($superAdmins as $admin) {
+            WhatsAppService::sendMessage($admin->whatsapp, $alertText);
+        }
+
+        Log::info('DELIVERY_ALERT: Superadmins notificados de mensaje fallido', [
+            'message_id' => $message->id,
+            'context' => $message->context_key,
+            'reason' => $reason,
+            'alerted_admins' => $superAdmins->pluck('id')->all(),
+        ]);
+    }
+
+    /**
+     * Parsea un comando STORE del superadmin.
+     * Formatos soportados:
+     *   STORE 2 WHATSAPP 573001234567
+     *   STORE 2 NOMBRE Taller X
+     *   STORE 2 DEMO | STORE 2 ACTIVE | STORE 2 INACTIVE
+     *   STORE 2 WHATSAPP 573001234567 NOMBRE Taller X
+     */
+    private function parseStoreCommand(string $text): ?array
+    {
+        if (!preg_match('/^STORE\s+(\d+)\s+(.+)$/i', trim($text), $matches)) {
+            return null;
+        }
+
+        $storeId = (int) $matches[1];
+        $rest    = trim($matches[2]);
+        $updates = [];
+
+        if (preg_match('/^(DEMO|ACTIVE|INACTIVE)$/i', $rest, $sm)) {
+            $updates['status'] = strtolower($sm[1]);
+        }
+
+        if (preg_match('/WHATSAPP\s+(\d{10,15})/i', $rest, $wm)) {
+            $updates['store_whatsapp'] = $wm[1];
+        }
+
+        if (preg_match('/NOMBRE\s+(.+?)(?:\s+WHATSAPP|\s+DEMO|\s+ACTIVE|$)/i', $rest, $nm)) {
+            $updates['name'] = trim($nm[1]);
+        }
+
+        return empty($updates) ? null : ['store_id' => $storeId, 'updates' => $updates];
+    }
+
+    /** Ejecuta el comando STORE: actualiza el taller indicado y responde por el número central. */
+    private function handleStoreCommand(string $fromPhone, array $command): void
+    {
+        $targetStore = Store::find($command['store_id']);
+
+        if (!$targetStore) {
+            WhatsAppService::sendMessage($fromPhone, "❌ Store #{$command['store_id']} no encontrado.");
+            return;
+        }
+
+        // WHATSAPP define un encargado (store_managers), no una columna del store.
+        $managerPhone = $command['updates']['store_whatsapp'] ?? null;
+        unset($command['updates']['store_whatsapp']);
+
+        if ($managerPhone) {
+            try {
+                // Registra o reactiva; no pisa el nombre ya configurado.
+                $storeManager = StoreManager::firstOrNew([
+                    'store_id' => $targetStore->id,
+                    'phone' => Phone::normalize($managerPhone),
+                ]);
+                $storeManager->is_active = true;
+                $storeManager->name ??= 'Encargado';
+                $storeManager->save();
+            } catch (\InvalidArgumentException $e) {
+                WhatsAppService::sendMessage($fromPhone, "❌ {$e->getMessage()}");
+                return;
+            }
+        }
+
+        $targetStore->update($command['updates']);
+
+        Log::info('STORE_COMMAND: Store actualizado por superadmin', [
+            'store_id' => $targetStore->id,
+            'fields'   => array_keys(array_filter([...$command['updates'], 'manager' => $managerPhone])),
+        ]);
+
+        $statusLabels = ['active' => '✅ Activo', 'demo' => '🎯 Demo', 'inactive' => '⏸️ Inactivo'];
+        $lines = ["✅ *Store #{$targetStore->id} actualizado:*"];
+        if (isset($command['updates']['status'])) {
+            $lines[] = '🔄 Status: ' . ($statusLabels[$command['updates']['status']] ?? $command['updates']['status']);
+        }
+        if (isset($command['updates']['name'])) {
+            $lines[] = "🏪 Nombre: {$command['updates']['name']}";
+        }
+        if ($managerPhone) {
+            $lines[] = "📱 Encargado: {$managerPhone}";
+        }
+
+        WhatsAppService::sendMessage($fromPhone, implode("\n", $lines));
+    }
+}
