@@ -107,17 +107,19 @@ describe('FallbackAIProvider', function () {
 });
 
 describe('AIProviderFactory', function () {
-    it('arma primario y fallback desde la configuración', function () {
+    it('arma primario y fallback (ambos OpenAI) desde la configuración', function () {
         config([
+            'ai.providers.openai.base_url' => 'https://api.openai.test/v1',
             'ai.agent.primary' => ['name' => 'openai', 'base_url' => 'https://api.openai.test/v1', 'api_key' => 'k1', 'model' => 'm1', 'timeout' => 5],
-            'ai.agent.fallback' => ['name' => 'xai', 'base_url' => 'https://api.x.test/v1', 'api_key' => 'k2', 'model' => 'm2', 'timeout' => 5],
+            'ai.agent.fallback' => ['name' => 'openai', 'base_url' => 'https://api.openai.test/v1', 'api_key' => 'k2', 'model' => 'm2', 'timeout' => 5],
         ]);
 
-        expect(AIProviderFactory::make()->name())->toBe('openai>xai');
+        expect(AIProviderFactory::make()->name())->toBe('openai>openai');
     });
 
     it('sin fallback configurado usa solo el primario; la key puede venir del panel de plataforma', function () {
         config([
+            'ai.providers.openai.base_url' => 'https://api.openai.test/v1',
             'ai.agent.primary' => ['name' => 'openai', 'base_url' => 'https://api.openai.test/v1', 'api_key' => null, 'model' => 'gpt-4o-mini', 'timeout' => 5],
             'ai.agent.fallback' => ['name' => 'xai', 'base_url' => 'https://api.x.test/v1', 'api_key' => null, 'model' => null],
         ]);

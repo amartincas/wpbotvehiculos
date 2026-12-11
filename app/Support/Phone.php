@@ -37,6 +37,6 @@ final class Phone
     /** Número central de la plataforma (normalizado) o '' si no está configurado. */
     public static function platform(): string
     {
-        return self::normalize(config('services.whatsapp.display_phone'));
+        return self::normalize(\App\Services\Platform\PlatformSettings::whatsapp()->displayPhone);
     }
 }

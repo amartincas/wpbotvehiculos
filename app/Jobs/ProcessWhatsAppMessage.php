@@ -326,8 +326,14 @@ class ProcessWhatsAppMessage implements ShouldQueue
         }
 
         try {
-            $apiKey = config('ai.agent.primary.api_key') ?: \App\Models\WhatsAppPlatformSetting::current()->ai_api_key;
-            $text = (new OpenAIService((string) $apiKey, 'whisper-1'))
+            // Whisper solo existe en OpenAI: la key la decide la fuente central.
+            $apiKey = \App\Services\Platform\PlatformSettings::transcriptionApiKey();
+
+            if (blank($apiKey)) {
+                throw new \RuntimeException('No OpenAI key available for transcription');
+            }
+
+            $text = (new OpenAIService($apiKey, 'whisper-1'))
                 ->transcribeAudio(Storage::disk('local')->path($localPath));
 
             if (blank($text)) {

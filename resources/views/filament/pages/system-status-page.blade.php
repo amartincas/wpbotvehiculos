@@ -5,21 +5,16 @@
 
         {{-- Salud general --}}
         <div class="grid grid-cols-1 gap-4 md:grid-cols-3">
-            <div class="rounded-xl border p-4 {{ $status['meta']['ok'] ? 'border-green-300 bg-green-50 dark:bg-green-950/30' : 'border-red-300 bg-red-50 dark:bg-red-950/30' }}">
-                <p class="text-sm font-medium text-gray-500 dark:text-gray-400">Conexión WhatsApp (Meta)</p>
-                <p class="mt-1 text-lg font-semibold {{ $status['meta']['ok'] ? 'text-green-700 dark:text-green-400' : 'text-red-700 dark:text-red-400' }}">
-                    {{ $status['meta']['ok'] ? '✅ Conectado' : '❌ Problema' }}
-                </p>
-                <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">{{ $status['meta']['message'] }}</p>
-            </div>
-
-            <div class="rounded-xl border p-4 {{ $status['ai']['ok'] ? 'border-green-300 bg-green-50 dark:bg-green-950/30' : 'border-red-300 bg-red-50 dark:bg-red-950/30' }}">
-                <p class="text-sm font-medium text-gray-500 dark:text-gray-400">Configuración de IA</p>
-                <p class="mt-1 text-lg font-semibold {{ $status['ai']['ok'] ? 'text-green-700 dark:text-green-400' : 'text-red-700 dark:text-red-400' }}">
-                    {{ $status['ai']['ok'] ? '✅ Configurada' : '❌ Incompleta' }}
-                </p>
-                <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">{{ $status['ai']['message'] }}</p>
-            </div>
+            @foreach (['meta' => 'Conexión WhatsApp (Meta)', 'ai' => 'Configuración de IA'] as $key => $title)
+                @php($card = $status[$key])
+                <div class="rounded-xl border p-4 {{ match ($card['level']) { 'ok' => 'border-green-300 bg-green-50 dark:bg-green-950/30', 'warn' => 'border-yellow-300 bg-yellow-50 dark:bg-yellow-950/30', default => 'border-red-300 bg-red-50 dark:bg-red-950/30' } }}">
+                    <p class="text-sm font-medium text-gray-500 dark:text-gray-400">{{ $title }}</p>
+                    <p class="mt-1 text-lg font-semibold {{ match ($card['level']) { 'ok' => 'text-green-700 dark:text-green-400', 'warn' => 'text-yellow-700 dark:text-yellow-400', default => 'text-red-700 dark:text-red-400' } }}">
+                        {{ $card['label'] }}
+                    </p>
+                    <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">{{ $card['message'] }}</p>
+                </div>
+            @endforeach
 
             <div class="rounded-xl border p-4 {{ $status['queue']['stalled'] ? 'border-red-300 bg-red-50 dark:bg-red-950/30' : 'border-green-300 bg-green-50 dark:bg-green-950/30' }}">
                 <p class="text-sm font-medium text-gray-500 dark:text-gray-400">Worker de la cola</p>

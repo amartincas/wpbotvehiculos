@@ -18,6 +18,10 @@ abstract class TestCase extends BaseTestCase
         // Los tests no dependen de assets compilados.
         $this->withoutVite();
 
+        // La fila de plataforma se memoiza en un estático: sin esto, la de
+        // un test anterior (ya revertida en BD) se filtraría al siguiente.
+        \App\Models\WhatsAppPlatformSetting::flushCache();
+
         config([
             'services.whatsapp.phone_number_id' => self::CENTRAL_PHONE_NUMBER_ID,
             'services.whatsapp.access_token' => self::CENTRAL_ACCESS_TOKEN,

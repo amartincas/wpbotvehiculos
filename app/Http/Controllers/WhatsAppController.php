@@ -60,7 +60,7 @@ class WhatsAppController extends Controller
     public function handle(Request $request): Response
     {
         $payload = $request->json()->all();
-        $platformPhoneId = (string) config('services.whatsapp.phone_number_id');
+        $platformPhoneId = \App\Services\Platform\PlatformSettings::whatsapp()->phoneNumberId;
 
         foreach (($payload['entry'] ?? []) as $entry) {
             foreach (($entry['changes'] ?? []) as $change) {

@@ -39,6 +39,14 @@ class AppServiceProvider extends ServiceProvider
 
         $this->configureDefaults();
 
+        // Los workers de cola son procesos de larga vida: se descarta la
+        // configuración de plataforma memoizada antes de cada job para que
+        // un cambio guardado desde el panel (WhatsApp/IA) se aplique en el
+        // siguiente job sin reiniciar el worker.
+        \Illuminate\Support\Facades\Queue::before(
+            fn () => \App\Models\WhatsAppPlatformSetting::flushCache()
+        );
+
         // Register Livewire components
         Livewire::component('whats-app-chat-center', \App\Livewire\WhatsAppChatCenter::class);
     }

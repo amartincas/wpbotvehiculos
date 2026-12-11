@@ -34,8 +34,7 @@ class CheckStoreSetup
             }
 
             if ($user->is_super_admin) {
-                $settings = \App\Models\WhatsAppPlatformSetting::current();
-                session(['platform_setup_incomplete' => empty($settings->ai_api_key)
+                session(['platform_setup_incomplete' => \App\Services\Platform\PlatformSettings::aiPrimary() === null
                     || blank(config('services.whatsapp.app_secret'))
                     || blank(config('services.whatsapp.verify_token'))
                     || !\App\Services\WhatsAppService::isConfigured()]);

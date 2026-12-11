@@ -3,21 +3,34 @@
 namespace App\Models;
 
 use Illuminate\Database\Eloquent\Attributes\Fillable;
+use Illuminate\Database\Eloquent\Attributes\Hidden;
 use Illuminate\Database\Eloquent\Model;
 
 /**
- * Configuración global de IA de la plataforma.
+ * Configuración central de la plataforma administrada desde el panel
+ * (Configuración Plataforma): número central de WhatsApp e IA.
  *
- * Las credenciales de WhatsApp ya NO viven aquí: cada número pertenece a un
- * restaurante (columnas wa_* de `stores`) y la configuración de la Meta App
- * (verify_token, app_secret, app_id, graph_version) está en
- * config('services.whatsapp').
+ * No leer estas columnas directamente para operar: la fuente efectiva
+ * (panel con fallback al .env) la resuelve App\Services\Platform\PlatformSettings.
+ *
+ * META_APP_SECRET y META_VERIFY_TOKEN (webhook) viven solo en el .env.
  */
 #[Fillable([
     'ai_provider',
     'ai_model',
     'ai_api_key',
+    'wa_phone_number_id',
+    'wa_business_account_id',
+    'wa_access_token',
+    'wa_display_phone',
+    'wa_check_status',
+    'wa_checked_at',
+    'wa_check_fingerprint',
+    'ai_check_status',
+    'ai_checked_at',
+    'ai_check_fingerprint',
 ])]
+#[Hidden(['ai_api_key', 'wa_access_token', 'wa_verify_token', 'wa_check_fingerprint', 'ai_check_fingerprint'])]
 class WhatsAppPlatformSetting extends Model
 {
     protected $table = 'whatsapp_platform_settings';
@@ -29,22 +42,32 @@ class WhatsAppPlatformSetting extends Model
         return [
             'ai_provider' => 'string',
             'ai_api_key' => 'encrypted',
+            'wa_access_token' => 'encrypted',
+            'wa_checked_at' => 'datetime',
+            'ai_checked_at' => 'datetime',
         ];
     }
 
     /**
-     * The single global row (id=1) holding platform-wide AI settings.
-     * Memoized per-request (not a shared cache store) to avoid re-querying on
-     * every access without the pitfalls of serializing an Eloquent model
-     * through a cross-process cache.
+     * La fila global única (id=1).
+     *
+     * Memoizada por proceso. En HTTP cada request es un proceso nuevo; en
+     * los workers de cola se limpia antes de cada job (AppServiceProvider,
+     * Queue::before) para que un cambio guardado desde el panel se aplique
+     * en el siguiente job sin reiniciar el worker.
      */
     public static function current(): self
     {
         return static::$cached ??= static::firstOrCreate(['id' => 1]);
     }
 
+    public static function flushCache(): void
+    {
+        static::$cached = null;
+    }
+
     protected static function booted(): void
     {
-        static::saved(fn () => static::$cached = null);
+        static::saved(fn () => static::flushCache());
     }
 }

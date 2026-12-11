@@ -5,8 +5,15 @@ use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 
+/**
+ * Migración histórica bajo prueba. Su down() vuelve a crear las columnas
+ * wa_* de la plataforma, así que antes se revierte (en orden inverso) la
+ * migración posterior que las reintrodujo para el número central.
+ */
 function credentialMigration(): object
 {
+    (require database_path('migrations/2026_12_11_000001_add_central_whatsapp_credentials_to_platform_settings.php'))->down();
+
     return require database_path('migrations/2026_10_04_000001_move_whatsapp_credentials_to_stores.php');
 }
 

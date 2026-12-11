@@ -90,7 +90,7 @@ it('no llama a Meta si el número central no está configurado', function () {
     expect(WhatsAppService::sendMessage('573001112233', 'hola'))->toBeFalse()
         ->and(WhatsAppService::sendTemplateMessage('573001112233', 't', 'es_CO'))->toBeFalse()
         ->and(WhatsAppService::downloadMedia('media-1'))->toBeNull()
-        ->and(WhatsAppService::testPlatformConnection()['success'])->toBeFalse();
+        ->and(WhatsAppService::checkCredentials(\App\Services\Platform\PlatformSettings::whatsapp())->ok())->toBeFalse();
 
     Http::assertNothingSent();
 });

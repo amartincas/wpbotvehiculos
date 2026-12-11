@@ -4,7 +4,7 @@ namespace App\Filament\Pages;
 
 use App\Models\Store;
 use App\Models\WhatsAppMessage;
-use App\Models\WhatsAppPlatformSetting;
+use App\Services\Platform\PlatformSettings;
 use BackedEnum;
 use Carbon\Carbon;
 use Filament\Actions\Action;
@@ -33,11 +33,9 @@ class SystemStatusPage extends Page
      */
     public function getStatusData(): array
     {
-        $settings = WhatsAppPlatformSetting::current();
-
         return [
             'meta' => $this->checkMetaConnection(),
-            'ai' => $this->checkAiConfigured($settings),
+            'ai' => $this->checkAiConfigured(),
             'queue' => $this->checkQueueHealth(),
             'deliveries' => $this->checkRecentDeliveries(),
             'recentFailures' => $this->recentFailures(),
@@ -45,39 +43,67 @@ class SystemStatusPage extends Page
     }
 
     /**
-     * Configuración del número CENTRAL (plataforma) y de la Meta App. La
-     * prueba en vivo contra Meta está en Configuración de la plataforma.
+     * Configuración del número CENTRAL (panel o .env) y de la Meta App
+     * (.env). La prueba en vivo contra Meta está en Configuración Plataforma.
      */
     protected function checkMetaConnection(): array
     {
+        $whatsapp = PlatformSettings::whatsapp();
+
         $missing = array_keys(array_filter([
             'META_APP_SECRET' => blank(config('services.whatsapp.app_secret')),
             'META_VERIFY_TOKEN' => blank(config('services.whatsapp.verify_token')),
-            'WHATSAPP_PHONE_NUMBER_ID' => blank(config('services.whatsapp.phone_number_id')),
-            'WHATSAPP_ACCESS_TOKEN' => blank(config('services.whatsapp.access_token')),
+            'Phone Number ID' => $whatsapp->phoneNumberId === '',
+            'Access Token' => $whatsapp->accessToken === '',
         ]));
 
         $operable = Store::operational()->get()->filter(fn (Store $store) => $store->canOperateWorkshop())->count();
-        $summary = 'Número central ' . (config('services.whatsapp.display_phone') ?: '(sin número visible configurado)')
+        $summary = 'Número central ' . ($whatsapp->displayPhone ?: '(sin número visible configurado)')
+            . ' (fuente: ' . self::sourceLabel($whatsapp->source) . ')'
             . ". {$operable} taller(es) operativos con suscripción vigente.";
 
         if ($missing) {
-            return ['ok' => false, 'message' => 'Falta configurar: ' . implode(', ', $missing) . '. ' . $summary];
+            return ['ok' => false, 'level' => 'error', 'label' => '❌ Problema', 'message' => 'Falta configurar: ' . implode(', ', $missing) . '. ' . $summary];
         }
 
-        return ['ok' => true, 'message' => $summary];
+        return self::withConnection(PlatformSettings::whatsappConnection(), $summary, 'Probar WhatsApp');
     }
 
-    protected function checkAiConfigured(WhatsAppPlatformSetting $settings): array
+    /**
+     * "Conectado" solo si la última prueba externa fue exitosa con las
+     * credenciales activas; configurado sin prueba = "Sin verificar".
+     */
+    private static function withConnection(array $connection, string $summary, string $testLabel): array
     {
-        $ok = !empty($settings->ai_provider) && !empty($settings->ai_model) && !empty($settings->ai_api_key);
+        return match ($connection['state']) {
+            PlatformSettings::CONNECTED => ['ok' => true, 'level' => 'ok', 'label' => '✅ Conectado', 'message' => $summary],
+            PlatformSettings::FAILED => ['ok' => false, 'level' => 'error', 'label' => '❌ Rechazado', 'message' => ucfirst(\App\Services\Platform\CheckResult::kindLabel((string) $connection['kind'])) . '. ' . $summary],
+            default => ['ok' => false, 'level' => 'warn', 'label' => '⚠️ Sin verificar', 'message' => "Usa «{$testLabel}» en Configuración Plataforma. {$summary}"],
+        };
+    }
 
-        return [
-            'ok' => $ok,
-            'message' => $ok
-                ? "{$settings->ai_provider} / {$settings->ai_model}"
-                : 'Proveedor, modelo o llave de IA sin configurar.',
-        ];
+    protected function checkAiConfigured(): array
+    {
+        $primary = PlatformSettings::aiPrimary();
+
+        if (!$primary) {
+            return ['ok' => false, 'level' => 'error', 'label' => '❌ Incompleta', 'message' => 'Proveedor, modelo o llave de IA sin configurar (ni en el panel ni en el .env).'];
+        }
+
+        return self::withConnection(
+            PlatformSettings::aiConnection(),
+            "{$primary->provider} / {$primary->model} (fuente: " . self::sourceLabel($primary->source) . ')',
+            'Probar IA',
+        );
+    }
+
+    public static function sourceLabel(string $source): string
+    {
+        return match ($source) {
+            PlatformSettings::SOURCE_PANEL => 'panel',
+            PlatformSettings::SOURCE_ENV => '.env del servidor',
+            default => 'sin configurar',
+        };
     }
 
     protected function checkQueueHealth(): array

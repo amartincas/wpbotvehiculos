@@ -6,7 +6,6 @@ use App\Support\Phone;
 use Illuminate\Database\Eloquent\Attributes\Fillable;
 use Illuminate\Database\Eloquent\Attributes\Hidden;
 use Illuminate\Database\Eloquent\Builder;
-use Illuminate\Database\Eloquent\Casts\Attribute;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\HasMany;
@@ -22,7 +21,7 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
     'status',
 ])]
 // wa_*: columnas heredadas (un número por store). El número es central
-// (config services.whatsapp); se conservan sin uso hasta la limpieza física.
+// (PlatformSettings::whatsapp()); se conservan sin uso hasta la limpieza física.
 #[Hidden(['wa_access_token'])]
 class Store extends Model
 {
@@ -52,22 +51,6 @@ class Store extends Model
             'wa_access_token' => 'encrypted',
             'wa_connected_at' => 'datetime',
         ];
-    }
-
-    /** Las credenciales de IA son globales (WhatsAppPlatformSetting). */
-    protected function aiProvider(): Attribute
-    {
-        return Attribute::make(get: fn () => WhatsAppPlatformSetting::current()->ai_provider);
-    }
-
-    protected function aiModel(): Attribute
-    {
-        return Attribute::make(get: fn () => WhatsAppPlatformSetting::current()->ai_model);
-    }
-
-    protected function aiApiKey(): Attribute
-    {
-        return Attribute::make(get: fn () => WhatsAppPlatformSetting::current()->ai_api_key);
     }
 
     public function conversations(): HasMany

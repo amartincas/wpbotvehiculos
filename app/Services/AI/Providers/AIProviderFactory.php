@@ -2,53 +2,71 @@
 
 namespace App\Services\AI\Providers;
 
-use App\Models\WhatsAppPlatformSetting;
+use App\Services\Platform\AiEndpoint;
+use App\Services\Platform\PlatformSettings;
+use Illuminate\Support\Facades\Log;
 
 /**
- * Arma la cadena primario → fallback desde config('ai.agent').
+ * Arma la cadena de IA en orden de prioridad:
+ *
+ *   1. panel        — PlatformSettings::panelAi()   (Configuración Plataforma)
+ *   2. env_primary  — PlatformSettings::envAi()     (AI_PRIMARY_*)
+ *   3. env_fallback — PlatformSettings::fallbackAi() (AI_FALLBACK_*)
+ *
+ * Solo entran fuentes completas y habilitadas para el agente (hoy solo
+ * OpenAI con el endpoint del catálogo). Dos fuentes idénticas (mismo
+ * endpoint, modelo y API key) se usan una sola vez, para no repetir la misma
+ * llamada. FallbackAIProvider recorre la cadena; no hay otra lógica de
+ * selección ni de fallback de IA en la aplicación.
  */
 class AIProviderFactory
 {
+    public const SOURCE_PANEL = 'panel';
+    public const SOURCE_ENV_PRIMARY = 'env_primary';
+    public const SOURCE_ENV_FALLBACK = 'env_fallback';
+
     public static function make(): AIProviderInterface
     {
-        $providers = array_values(array_filter([
-            self::primary(),
-            self::fromConfig(config('ai.agent.fallback', [])),
-        ]));
+        self::warnIfNotEnabled('primary');
+        self::warnIfNotEnabled('fallback');
 
-        return new FallbackAIProvider(...$providers);
-    }
+        $chain = [];
 
-    private static function primary(): ?AIProviderInterface
-    {
-        $config = config('ai.agent.primary', []);
-
-        // Sin key en .env se reutiliza la configurada en el panel de
-        // plataforma, siempre que ese proveedor sea OpenAI.
-        if (blank($config['api_key'] ?? null)) {
-            $platform = WhatsAppPlatformSetting::current();
-
-            if ($platform->ai_provider === 'openai' && filled($platform->ai_api_key)) {
-                $config['api_key'] = $platform->ai_api_key;
-                $config['model'] = $platform->ai_model ?: ($config['model'] ?? null);
+        foreach ([
+            self::SOURCE_PANEL => PlatformSettings::panelAi(),
+            self::SOURCE_ENV_PRIMARY => PlatformSettings::envAi(),
+            self::SOURCE_ENV_FALLBACK => PlatformSettings::fallbackAi(),
+        ] as $source => $endpoint) {
+            if (!$endpoint) {
+                continue;
             }
+
+            $identity = hash('sha256', implode("\0", [rtrim($endpoint->baseUrl, '/'), $endpoint->model, $endpoint->apiKey]));
+            $chain[$identity] ??= self::fromEndpoint($endpoint, $source);
         }
 
-        return self::fromConfig($config);
+        return new FallbackAIProvider(...array_values($chain));
     }
 
-    private static function fromConfig(array $config): ?AIProviderInterface
+    public static function fromEndpoint(AiEndpoint $endpoint, string $source = ''): OpenAICompatibleProvider
     {
-        if (blank($config['api_key'] ?? null) || blank($config['model'] ?? null) || blank($config['base_url'] ?? null)) {
-            return null;
-        }
-
         return new OpenAICompatibleProvider(
-            name: (string) ($config['name'] ?? 'provider'),
-            baseUrl: (string) $config['base_url'],
-            apiKey: (string) $config['api_key'],
-            model: (string) $config['model'],
-            timeout: (int) ($config['timeout'] ?? 25),
+            name: $endpoint->provider,
+            baseUrl: $endpoint->baseUrl,
+            apiKey: $endpoint->apiKey,
+            model: $endpoint->model,
+            timeout: $endpoint->timeout,
+            source: $source,
         );
+    }
+
+    /** Un proveedor del .env configurado pero no habilitado se ignora y se avisa (sin secretos). */
+    private static function warnIfNotEnabled(string $role): void
+    {
+        $env = PlatformSettings::envEndpoint($role);
+
+        if ($env['reason'] === PlatformSettings::ENV_AI_NOT_ENABLED) {
+            Log::warning('AI_PROVIDER_NOT_ENABLED', ['role' => $role, 'provider' => $env['name']]);
+        }
     }
 }

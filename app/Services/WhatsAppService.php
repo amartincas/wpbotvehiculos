@@ -2,6 +2,10 @@
 
 namespace App\Services;
 
+use App\Services\Platform\CheckResult;
+use App\Services\Platform\PlatformSettings;
+use App\Services\Platform\WhatsAppCredentials;
+use App\Support\Phone;
 use App\Support\LogContext;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
@@ -9,8 +13,9 @@ use Illuminate\Support\Facades\Storage;
 
 /**
  * Cliente de la WhatsApp Cloud API para el NÚMERO CENTRAL de la plataforma.
- * Las credenciales vienen de config('services.whatsapp') (.env); las
- * columnas stores.wa_* son heredadas y no se usan.
+ * Las credenciales las resuelve PlatformSettings::whatsapp() (panel con
+ * fallback al .env); las columnas stores.wa_* son heredadas y no se usan.
+ * Ningún método registra el access token.
  *
  * Ningún método registra destinatarios ni contenido en los logs.
  */
@@ -35,7 +40,7 @@ class WhatsAppService
     /** El número central tiene lo mínimo para usar la Cloud API. */
     public static function isConfigured(): bool
     {
-        return filled(config('services.whatsapp.phone_number_id')) && filled(config('services.whatsapp.access_token'));
+        return PlatformSettings::whatsapp()->isComplete();
     }
 
     private static function ensureCredentials(string $operation): bool
@@ -189,14 +194,16 @@ class WhatsAppService
                 WhatsAppStatusTracker::markPending($messageId);
             }
 
-            $response = Http::withToken((string) config('services.whatsapp.access_token'))
+            // Remitente: siempre el phone_number_id activo. Un respaldo solo
+            // cambia el token, nunca el número (ver withCredentialFallback).
+            [$response] = self::withCredentialFallback($operation, fn (WhatsAppCredentials $credentials) => Http::withToken($credentials->accessToken)
                 ->timeout(15)
-                ->post(self::graphUrl(config('services.whatsapp.phone_number_id') . '/messages'), [
+                ->post(self::graphUrl($credentials->phoneNumberId . '/messages'), [
                     'messaging_product' => 'whatsapp',
                     'recipient_type' => 'individual',
                     'to' => $to,
                     ...$message,
-                ]);
+                ]), ['message_id' => $messageId]);
 
             if (!$response->successful()) {
                 if ($messageId !== null) {
@@ -239,39 +246,107 @@ class WhatsAppService
     }
 
     /**
-     * Prueba credenciales contra la Graph API (GET del phone_number_id).
+     * Ejecuta una llamada a la Graph API con las credenciales activas y, solo
+     * en un caso muy acotado, la repite UNA vez con las del .env:
      *
-     * @return array{success: bool, message: string}
+     * - las activas vienen del panel (Filament), y
+     * - Meta respondió un rechazo DEFINITIVO de credencial: HTTP 401/403 o
+     *   error.code 190 (token inválido o expirado). Ese rechazo ocurre antes
+     *   de procesar el mensaje, así que repetir no puede duplicarlo, y
+     * - WHATSAPP_* del .env está completo, con EXACTAMENTE el mismo
+     *   phone_number_id (el remitente no cambia) y un token distinto.
+     *
+     * Nunca hay respaldo ante timeout, error de red (excepción: se propaga),
+     * 429 o 5xx: el resultado es ambiguo y repetir podría duplicar mensajes.
+     * Cada operación empieza de nuevo por el panel. Los logs llevan la causa y
+     * la fuente, nunca tokens.
+     *
+     * @param \Closure(WhatsAppCredentials): \Illuminate\Http\Client\Response $request
+     * @return array{0: \Illuminate\Http\Client\Response, 1: WhatsAppCredentials} respuesta final y credenciales que la produjeron
      */
-    public static function testConnection(string $phoneNumberId, string $accessToken): array
+    private static function withCredentialFallback(string $operation, \Closure $request, array $logContext = []): array
     {
-        try {
-            $response = Http::withToken($accessToken)->timeout(10)->get(self::graphUrl($phoneNumberId));
+        $credentials = PlatformSettings::whatsapp();
+        $response = $request($credentials);
 
-            if ($response->successful()) {
-                return [
-                    'success' => true,
-                    'message' => 'Conexión correcta. Número: ' . ($response->json('display_phone_number') ?? 'desconocido'),
-                ];
-            }
-
-            return [
-                'success' => false,
-                'message' => 'Conexión fallida: ' . ($response->json('error.message') ?? 'error desconocido de Meta'),
-            ];
-        } catch (\Exception $e) {
-            return ['success' => false, 'message' => 'No se pudo probar la conexión: ' . class_basename($e)];
+        if ($credentials->source !== PlatformSettings::SOURCE_PANEL || !self::isDefinitiveAuthError($response)) {
+            return [$response, $credentials];
         }
+
+        $env = PlatformSettings::envWhatsApp();
+        $context = [
+            'operation' => $operation,
+            'status' => $response->status(),
+            'meta_code' => $response->json('error.code'),
+            'from' => 'panel',
+            'to' => 'env',
+            ...$logContext,
+        ];
+
+        $blocked = match (true) {
+            !$env->isComplete() => 'env_incomplete',
+            $env->phoneNumberId !== $credentials->phoneNumberId => 'phone_number_id_mismatch',
+            hash_equals($env->accessToken, $credentials->accessToken) => 'same_token',
+            default => null,
+        };
+
+        if ($blocked !== null) {
+            Log::warning('WHATSAPP_CREDENTIAL_FALLBACK_BLOCKED', [...$context, 'reason' => $blocked]);
+
+            return [$response, $credentials];
+        }
+
+        Log::warning('WHATSAPP_CREDENTIAL_FALLBACK', $context);
+
+        return [$request($env), $env];
     }
 
-    /** Prueba las credenciales del número central configurado. */
-    public static function testPlatformConnection(): array
+    /** Rechazo definitivo de credencial por parte de Meta. */
+    private static function isDefinitiveAuthError(\Illuminate\Http\Client\Response $response): bool
     {
-        if (!self::isConfigured()) {
-            return ['success' => false, 'message' => 'Faltan WHATSAPP_PHONE_NUMBER_ID o WHATSAPP_ACCESS_TOKEN.'];
+        return in_array($response->status(), [401, 403], true)
+            || (!$response->successful() && (int) $response->json('error.code') === 190 && $response->status() < 500);
+    }
+
+    /**
+     * Prueba credenciales contra la Graph API (GET del phone_number_id) y,
+     * si hay número visible, que coincida con el registrado en Meta. Solo
+     * consulta: no persiste nada. El mensaje nunca incluye el token.
+     */
+    public static function checkCredentials(WhatsAppCredentials $credentials): CheckResult
+    {
+        if (!$credentials->isComplete()) {
+            return new CheckResult(CheckResult::CONFIG, 'Faltan Phone Number ID o Access Token (ni en el panel ni en el .env).');
         }
 
-        return self::testConnection((string) config('services.whatsapp.phone_number_id'), (string) config('services.whatsapp.access_token'));
+        try {
+            $response = Http::withToken($credentials->accessToken)
+                ->timeout(10)
+                ->get(self::graphUrl(rawurlencode($credentials->phoneNumberId)));
+        } catch (\Exception $e) {
+            return new CheckResult(CheckResult::UNAVAILABLE, 'Meta no respondió (' . class_basename($e) . '). Inténtalo más tarde.');
+        }
+
+        if ($response->successful()) {
+            $metaDisplay = Phone::normalize((string) $response->json('display_phone_number'));
+            $expected = Phone::normalize($credentials->displayPhone);
+
+            if ($expected !== '' && $metaDisplay !== '' && $metaDisplay !== $expected) {
+                return new CheckResult(CheckResult::CONFIG, "El número de visualización ({$expected}) no coincide con el registrado en Meta para ese Phone Number ID ({$metaDisplay}).");
+            }
+
+            return new CheckResult(CheckResult::OK, 'Conexión correcta. Número en Meta: ' . ($metaDisplay ?: 'desconocido') . '.');
+        }
+
+        $error = PlatformSettings::redact(mb_substr((string) ($response->json('error.message') ?? 'sin detalle'), 0, 200), $credentials->accessToken);
+        $kind = match ((int) $response->json('error.code')) {
+            190, 10, 200 => CheckResult::AUTH,               // token inválido/expirado o sin permiso
+            4, 17, 32, 613, 80007 => CheckResult::UNAVAILABLE, // límites de tasa
+            100, 803 => CheckResult::CONFIG,                 // ID inexistente o inaccesible
+            default => CheckResult::kindForHttpStatus($response->status()),
+        };
+
+        return new CheckResult($kind, 'Meta: ' . CheckResult::kindLabel($kind) . " (HTTP {$response->status()}: {$error}).");
     }
 
     /**
@@ -285,10 +360,12 @@ class WhatsAppService
             return null;
         }
 
-        $token = (string) config('services.whatsapp.access_token');
-
         try {
-            $urlResponse = Http::withToken($token)->timeout(30)->get(self::graphUrl($mediaId));
+            [$urlResponse, $credentials] = self::withCredentialFallback(
+                'downloadMedia',
+                fn (WhatsAppCredentials $credentials) => Http::withToken($credentials->accessToken)->timeout(30)->get(self::graphUrl($mediaId)),
+            );
+            $token = $credentials->accessToken;
             $downloadUrl = $urlResponse->successful() ? $urlResponse->json('url') : null;
 
             if (!$downloadUrl) {
