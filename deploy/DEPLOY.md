@@ -49,7 +49,7 @@ código que lo usa (ver 1.2). En el servidor **nunca** se ejecuta `npm`.
 | 0.3 | Extensiones de PHP 8.4 (CLI y web) | `PHP84 -m` | Falta alguna obligatoria (ver la lista de abajo). |
 | 0.4 | Composer ejecutable con PHP 8.4 | `PHP84 $(which composer) -V` | Composer no corre con 8.4. |
 | 0.5 | MySQL ≥ 8.0 o MariaDB ≥ 10.6 | En phpMyAdmin: `SELECT VERSION();` | La versión es menor: la cola usa `SKIP LOCKED`. |
-| 0.6 | Cron cada minuto permitido | Panel → Cron Jobs | El proveedor solo permite intervalos de 5 min o más (ver los riesgos). |
+| 0.6 | Cron cada minuto permitido | Panel → Cron Jobs | Si el mínimo es 5 min no se para: usar la variante 11.2. |
 | 0.7 | `flock` disponible | `which flock` | No existe. Habría que adaptar el script. |
 | 0.8 | Salida HTTPS hacia `graph.facebook.com`, `api.openai.com` y `github.com` | `curl -sS -o /dev/null -w "%{http_code}\n" https://graph.facebook.com/`, `curl -sS -o /dev/null -w "%{http_code}\n" https://api.openai.com/v1/models` (401 sin clave es correcto) y `git ls-remote REPO HEAD` | Timeout o error de conexión: hay un firewall saliente. |
 | 0.9 | Subdominio con SSL válido | Navegador → `https://<subdominio>` sin aviso de certificado | No hay SSL. Meta exige HTTPS válido para el webhook. |
@@ -304,7 +304,12 @@ WhatsApp** y **Probar IA**: solo entonces el estado pasa a «✅ Conectado».
 
 ---
 
-## 11. Cola: cron cada minuto
+## 11. Cola por cron
+
+Hay una sola cola (`QUEUE_CONNECTION=database`) y **un solo worker**: nunca
+dejar activas las dos variantes a la vez.
+
+### 11.1 Cron cada minuto (recomendado)
 
 El script es un archivo versionado: **no se edita en el servidor** (bloquearía
 los siguientes `git checkout`). Si PHP 8.4 no está en `/opt/alt/php84/usr/bin/php`,
@@ -335,6 +340,43 @@ La segunda debe salir enseguida porque `flock` está ocupado.
 `pcntl` / `Call to undefined function pcntl_*`. En ese último caso, regístralo
 como riesgo: quitar `--timeout=240` exige un commit, no una edición en el
 servidor.
+
+### 11.2 Hosting con cron mínimo de 5 minutos
+
+Si el proveedor no permite cron cada minuto, se usa un script **propio del
+servidor** (fuera de Git), por ejemplo `APP/bot_runner.sh`, que durante unos
+260 s repite `queue:work --stop-when-empty` con pausas de 15 s:
+
+```
+*/5 * * * * /bin/bash APP/bot_runner.sh
+```
+
+Requisitos obligatorios del script:
+
+- **Lock** (por PID o `flock`): si el ciclo anterior sigue vivo, el nuevo sale
+  sin hacer nada.
+- **`--timeout=240`** en `queue:work`. Un mensaje puede encadenar varias
+  llamadas a la IA y, con el respaldo entre fuentes, esperar 25 s por cada
+  fuente que no responda. Con un timeout corto (p. ej. 60) el worker corta el
+  job a medias y la cola lo reejecuta completo: tools y respuestas duplicadas.
+- **`--tries=1`** y **sin `--force`** (en mantenimiento no se procesa nada).
+- En `.env`: **`DB_QUEUE_RETRY_AFTER=300`** (mayor que el timeout), seguido de
+  `PHP84 artisan optimize`.
+
+Verificación:
+
+```bash
+grep -n -- '--timeout' APP/bot_runner.sh                     # --timeout=240
+PHP84 artisan tinker --execute="echo config('queue.connections.database.retry_after'), PHP_EOL;"   # 300
+tail -n 15 APP/storage/logs/cron_debug.log                   # ciclos "Ejecutando worker..." sin errores
+```
+
+- Con varios proyectos en la misma cuenta, cada uno tiene su línea de cron y su
+  script: verificar siempre la ruta de **este** proyecto.
+- Latencia: normalmente unos segundos; hasta ~1 min si el mensaje llega justo
+  entre dos ciclos.
+- El script no se actualiza con `git pull`: cualquier cambio de estos valores
+  se hace a mano en el servidor.
 
 ---
 
@@ -452,8 +494,13 @@ PHP84 $(which composer) install --no-dev --optimize-autoloader --no-interaction
 chmod -R u+rwX,go-rwx storage bootstrap/cache && chmod 600 .env
 git status --porcelain      # vacío
 
-# Intercambio (con el sitio en mantenimiento)
-cd ~ && PHP84 APP/artisan down --retry=60
+# Intercambio (con el sitio en mantenimiento). El estado de mantenimiento vive
+# en storage/framework/down de CADA carpeta: se activa en las dos, con el mismo
+# secreto; si no, la carpeta nueva quedaría abierta antes de migrar.
+cd ~
+SECRET=$(openssl rand -hex 24)
+PHP84 APP/artisan down --retry=60 --secret="$SECRET"
+PHP84 wpbotvehiculos.git-new/artisan down --retry=60 --secret="$SECRET"
 mv APP APP.prev-sftp && mv wpbotvehiculos.git-new APP
 cd APP
 # Si este commit trae migraciones o un anexo, seguir 14.2 desde `migrate:status`.
@@ -463,7 +510,8 @@ PHP84 artisan up
 ```
 
 Si la línea de cron apuntaba a `APP/deploy/queue-worker.sh`, sigue siendo
-válida (misma ruta). Si el script se había editado en el servidor (p. ej.
+válida (misma ruta). Un script propio del servidor (11.2) no está en Git:
+copiarlo también a la carpeta nueva antes del intercambio. Si el script se había editado en el servidor (p. ej.
 `PHP_BIN`), pasar ese valor a la línea de cron (sección 11).
 
 **Volver atrás** (si algo falla antes de migrar): `artisan down` en la nueva,

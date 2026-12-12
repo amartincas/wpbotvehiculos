@@ -4,6 +4,11 @@
 # por Git. Se regenera con `npm ci && npm run build` antes de cada commit
 # que toque resources/css o resources/js (ver deploy/DEPLOY.md).
 /public/hot
+# Generados en el servidor (hosting compartido): logs de PHP por carpeta,
+# caché de Filament y validación de certificados.
+error_log
+/bootstrap/cache/filament/
+/.well-known/
 /public/storage
 /storage/*.key
 /storage/pail
