@@ -7,9 +7,12 @@ use App\Models\Store;
 use App\Models\StoreManager;
 use App\Services\AI\Providers\AIProviderInterface;
 use App\Services\AI\Tools\AgentTools;
+use App\Services\AI\Tools\GuestTools;
 use App\Services\AI\Tools\OwnerTools;
 use App\Services\AI\Tools\WorkshopTools;
 use App\Services\Conversations\ConversationContext;
+use App\Services\Registration\RegistrationButtonHandler;
+use App\Services\Registration\WorkshopRegistrationService;
 use App\Services\Workshop\OwnerHistoryService;
 use App\Services\Workshop\WorkOrderDraftService;
 use App\Services\Workshop\WorkOrderReportService;
@@ -22,7 +25,7 @@ use App\Support\Phone;
  * Agente conversacional por contexto (ya resuelto y autorizado en backend):
  * - taller: tools de órdenes de trabajo (WorkshopTools),
  * - propietario registrado: consulta de su historial (OwnerTools),
- * - contacto sin registro: sin tools ni acceso a historial.
+ * - contacto sin registro: solo proponer el registro de un taller (GuestTools), sin acceso a historial.
  *
  * La IA solo redacta y propone datos; el backend valida, autoriza y
  * escribe. La IA nunca genera SQL ni elige taller, contacto o permisos.
@@ -122,6 +125,11 @@ class ConversationAgent
             $owner = Contact::where('phone', Phone::normalize($phone))->first();
 
             return $owner?->isRegisteredOwner() ? new OwnerTools($owner, app(OwnerHistoryService::class)) : null;
+        }
+
+        if ($context->type === ConversationContext::GUEST) {
+            // Solo proponer el registro de un taller; el teléfono es el del remitente.
+            return new GuestTools(Phone::normalize($phone), app(WorkshopRegistrationService::class), app(RegistrationButtonHandler::class));
         }
 
         return null;

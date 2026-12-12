@@ -7,7 +7,8 @@ use Illuminate\Database\Eloquent\Model;
 
 /**
  * Sesión de WhatsApp de un teléfono con el número central: contexto activo,
- * mensajes en espera de selección de contexto y ventana de 24 h.
+ * mensajes en espera de selección de contexto, ventana de 24 h y borrador de
+ * registro de taller (registration_draft).
  * No define roles ni permisos (eso lo resuelve IdentityService).
  */
 class WhatsAppSession extends Model
@@ -21,6 +22,7 @@ class WhatsAppSession extends Model
         return [
             'context_expires_at' => 'datetime',
             'pending_messages' => 'array',
+            'registration_draft' => 'array',
             'last_inbound_at' => 'datetime',
         ];
     }

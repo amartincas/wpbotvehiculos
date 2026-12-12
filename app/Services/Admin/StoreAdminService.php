@@ -5,6 +5,7 @@ namespace App\Services\Admin;
 use App\Models\Store;
 use App\Models\StoreAuditEvent;
 use App\Models\User;
+use App\Services\Registration\RegistrationApprovalNotifier;
 use Illuminate\Support\Facades\DB;
 
 /**
@@ -52,7 +53,7 @@ class StoreAdminService
      */
     public function approve(Store $store, User $actor, ?string $reason = null, string $source = StoreAuditEvent::SOURCE_PANEL): Store
     {
-        return $this->transition($store, $actor, $source, $reason, function (Store $locked) use (&$reason) {
+        $approved = $this->transition($store, $actor, $source, $reason, function (Store $locked) use (&$reason) {
             if ($locked->review_decision !== null) {
                 throw new AdminActionException('El registro de este taller ya fue revisado.');
             }
@@ -69,6 +70,12 @@ class StoreAdminService
 
             return [StoreAuditEvent::STORE_APPROVED, ['legacy' => $legacy], $reason];
         });
+
+        // Aviso al solicitante (solo registros por WhatsApp), después del
+        // commit; nunca revierte ni condiciona la aprobación.
+        DB::afterCommit(fn () => app(RegistrationApprovalNotifier::class)->notify($approved));
+
+        return $approved;
     }
 
     /** Rechaza una solicitud pendiente. Terminal; no bloquea el teléfono para un nuevo registro. */

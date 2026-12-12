@@ -23,9 +23,21 @@ class StoresTable
     public static function configure(Table $table): Table
     {
         return $table
+            ->modifyQueryUsing(fn (Builder $query) => $query->with('registeredBy'))
             ->columns([
                 TextColumn::make('name')
                     ->searchable(),
+                TextColumn::make('city')
+                    ->label('Ciudad')
+                    ->searchable()
+                    ->placeholder('—'),
+                // Solo los registros hechos por WhatsApp tienen solicitante.
+                TextColumn::make('registeredBy.phone')
+                    ->label('Registrado por')
+                    ->description(fn (Store $record): ?string => $record->registeredBy?->name)
+                    ->searchable()
+                    ->placeholder('Panel')
+                    ->visible(fn (): bool => (bool) auth()->user()?->is_super_admin),
                 TextColumn::make('status')
                     ->label('Estado')
                     ->badge()

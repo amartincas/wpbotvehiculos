@@ -10,10 +10,12 @@ use Illuminate\Database\Eloquent\Attributes\Hidden;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 
 #[Fillable([
     'name',
+    'city',
     'description',
     'address',
     'public_phone',
@@ -150,6 +152,24 @@ class Store extends Model
     public function subscriptions(): HasMany
     {
         return $this->hasMany(StoreSubscription::class);
+    }
+
+    /** Contacto que solicitó el registro por WhatsApp (NULL si se creó desde el panel). */
+    public function registeredBy(): BelongsTo
+    {
+        return $this->belongsTo(Contact::class, 'registered_by_contact_id');
+    }
+
+    /** Solicitudes pendientes de revisión: estado pending y sin decisión. */
+    public function scopeAwaitingReview(Builder $query): Builder
+    {
+        return $query->where('status', self::STATUS_PENDING)->whereNull('review_decision');
+    }
+
+    /** Talleres cuyo registro por WhatsApp solicitó ese teléfono. */
+    public function scopeRegisteredByPhone(Builder $query, string $phone): Builder
+    {
+        return $query->whereHas('registeredBy', fn (Builder $contact) => $contact->where('phone', Phone::normalize($phone)));
     }
 
     public function payments(): HasMany

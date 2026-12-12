@@ -20,6 +20,7 @@ class StoreAuditEvent extends Model
 
     public const SOURCE_PANEL = 'panel';
     public const SOURCE_WHATSAPP_COMMAND = 'whatsapp_command';
+    public const SOURCE_WHATSAPP_REGISTRATION = 'whatsapp_registration';
     public const SOURCE_SYSTEM = 'system';
 
     public const STORE_REGISTERED = 'store_registered';

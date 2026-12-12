@@ -28,6 +28,13 @@ class StoreOperationsSections
                     ->required()
                     ->maxLength(255),
 
+                // El taller la consulta; solo el superadmin la modifica. Un
+                // campo deshabilitado no se guarda (no se deshidrata).
+                TextInput::make('city')
+                    ->label('Ciudad')
+                    ->maxLength(100)
+                    ->disabled(fn (): bool => ! auth()->user()?->is_super_admin),
+
                 TextInput::make('public_phone')
                     ->label('Teléfono público')
                     ->tel()

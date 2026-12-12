@@ -11,6 +11,7 @@ use App\Models\WhatsAppMessage;
 use App\Models\WhatsAppSession;
 use App\Services\Admin\AdminActionException;
 use App\Services\Admin\StoreAdminService;
+use App\Services\Notifications\SuperAdminNotifier;
 use App\Services\WhatsAppService;
 use App\Services\WhatsAppStatusTracker;
 use App\Support\LogContext;
@@ -131,7 +132,7 @@ class WhatsAppController extends Controller
                         'delivery_error' => json_encode($statusEvent['errors']),
                     ]);
 
-                    $this->alertSuperAdminsOfDeliveryFailure($trackedMessage, $statusEvent['errors']);
+                    app(SuperAdminNotifier::class)->deliveryFailure($trackedMessage, $statusEvent['errors']);
                 }
             } else {
                 Log::info('WhatsApp status event processed', [
@@ -237,42 +238,6 @@ class WhatsAppController extends Controller
         ProcessWhatsAppMessage::dispatch($fromPhone, $body, $phoneId, $type, $mediaId, $replyId);
 
         Log::info('WhatsApp message queued for processing', ['message_id' => $phoneId, 'type' => $type]);
-    }
-
-    /**
-     * Notifica por WhatsApp a los superadmins cuando Meta reporta que un
-     * mensaje saliente NO se pudo entregar. Solo la primera vez que ese
-     * wamid se marca como fallido.
-     */
-    private function alertSuperAdminsOfDeliveryFailure(WhatsAppMessage $message, array $errors): void
-    {
-        $superAdmins = User::where('is_super_admin', true)
-            ->whereNotNull('whatsapp')
-            ->get();
-
-        if ($superAdmins->isEmpty()) {
-            return;
-        }
-
-        $reason = $errors[0]['title'] ?? $errors[0]['message'] ?? 'Motivo desconocido';
-        $preview = mb_strimwidth($message->content ?? '', 0, 100, '…');
-
-        $alertText = "⚠️ *Mensaje de WhatsApp NO entregado*\n"
-            . 'Contexto: ' . ($message->context_key ?? 'sin contexto') . "\n"
-            . "Para: {$message->customer_phone}\n"
-            . "Contenido: \"{$preview}\"\n"
-            . "Motivo (Meta): {$reason}";
-
-        foreach ($superAdmins as $admin) {
-            WhatsAppService::sendMessage($admin->whatsapp, $alertText);
-        }
-
-        Log::info('DELIVERY_ALERT: Superadmins notificados de mensaje fallido', [
-            'message_id' => $message->id,
-            'context' => $message->context_key,
-            'reason' => $reason,
-            'alerted_admins' => $superAdmins->pluck('id')->all(),
-        ]);
     }
 
     /**

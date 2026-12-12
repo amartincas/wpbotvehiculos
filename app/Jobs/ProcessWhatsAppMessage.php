@@ -13,6 +13,7 @@ use App\Services\Conversations\ContextResolver;
 use App\Services\Conversations\ConversationContext;
 use App\Services\Conversations\InboundMessage;
 use App\Services\WhatsAppService;
+use App\Services\Registration\RegistrationButtonHandler;
 use App\Services\Workshop\WorkshopButtonHandler;
 use App\Support\LogContext;
 use Illuminate\Bus\Queueable;
@@ -135,6 +136,14 @@ class ProcessWhatsAppMessage implements ShouldQueue
             // explícita, sin IA. El handler re-autoriza el contexto.
             if (WorkshopButtonHandler::handles($this->replyId)) {
                 app(WorkshopButtonHandler::class)->handle($this->from, $this->replyId, $this->phoneId);
+
+                return;
+            }
+
+            // Botones del registro de talleres: acción explícita, sin IA,
+            // sobre el borrador de la sesión del remitente.
+            if (RegistrationButtonHandler::handles($this->replyId)) {
+                app(RegistrationButtonHandler::class)->handle($this->from, $this->replyId, $this->phoneId);
 
                 return;
             }

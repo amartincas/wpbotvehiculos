@@ -30,16 +30,19 @@ class WhatsAppTemplate extends Model
     /** Usos automáticos. Una plantilla sin purpose solo se usa manualmente desde el chat. */
     public const PURPOSE_WORK_ORDER_REPORT = 'work_order_report';
     public const PURPOSE_COMMERCIAL_INVITATION = 'commercial_invitation';
+    public const PURPOSE_REGISTRATION_APPROVED = 'registration_approved';
 
     /** purpose => categoría Meta obligatoria (operativa = utility, comercial = marketing). */
     public const PURPOSES = [
         self::PURPOSE_WORK_ORDER_REPORT => 'utility',
         self::PURPOSE_COMMERCIAL_INVITATION => 'marketing',
+        self::PURPOSE_REGISTRATION_APPROVED => 'utility',
     ];
 
     public const PURPOSE_LABELS = [
         self::PURPOSE_WORK_ORDER_REPORT => 'Informe de orden de trabajo (operativa)',
         self::PURPOSE_COMMERCIAL_INVITATION => 'Invitación a registrarse / suscribirse (comercial)',
+        self::PURPOSE_REGISTRATION_APPROVED => 'Registro de taller aprobado (operativa)',
     ];
 
     protected $table = 'whatsapp_templates';
