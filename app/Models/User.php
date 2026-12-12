@@ -26,14 +26,10 @@ class User extends Authenticatable implements FilamentUser
      * Un restaurante inactivo (p. ej. recién registrado y aún no aprobado)
      * no puede operar el panel.
      */
+    /** Filament es solo interno: únicamente el superadministrador entra. */
     public function canAccessPanel(Panel $panel): bool
     {
-        if ($this->is_super_admin) {
-            return true;
-        }
-
-        return $this->store_id !== null
-            && $this->store?->isOperational() === true;
+        return (bool) $this->is_super_admin;
     }
 
     protected function casts(): array

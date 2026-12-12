@@ -2,6 +2,8 @@
 
 namespace App\Models;
 
+use App\Services\Admin\AuditedWrite;
+use App\Services\Admin\ProtectedWriteException;
 use App\Support\Phone;
 use Illuminate\Database\Eloquent\Attributes\Fillable;
 use Illuminate\Database\Eloquent\Attributes\Hidden;
@@ -33,12 +35,25 @@ class Store extends Model
      */
     public const OPERATIONAL_STATUSES = ['active', 'demo'];
 
+    public const STATUS_PENDING = 'pending';
+    public const STATUS_ACTIVE = 'active';
+    public const STATUS_INACTIVE = 'inactive';
+    public const STATUS_DEMO = 'demo';
+
+    public const STATUSES = [self::STATUS_PENDING, self::STATUS_ACTIVE, self::STATUS_INACTIVE, self::STATUS_DEMO];
+
+    public const REVIEW_APPROVED = 'approved';
+    public const REVIEW_REJECTED = 'rejected';
+
+    /** Solo cambian dentro de StoreAdminService (AuditedWrite) y quedan auditados. */
+    public const PROTECTED_FIELDS = ['status', 'review_decision', 'reviewed_at', 'reviewed_by_user_id'];
+
     /**
      * Un store nuevo nace inactivo hasta que el superadmin lo active
      * (el registro público no debe dar acceso inmediato a la operación).
      */
     protected $attributes = [
-        'status' => 'inactive',
+        'status' => self::STATUS_INACTIVE,
         'timezone' => self::DEFAULT_TIMEZONE,
     ];
 
@@ -50,7 +65,17 @@ class Store extends Model
             'personality_type' => 'string',
             'wa_access_token' => 'encrypted',
             'wa_connected_at' => 'datetime',
+            'reviewed_at' => 'datetime',
         ];
+    }
+
+    protected static function booted(): void
+    {
+        static::updating(function (Store $store) {
+            if ($store->isDirty(self::PROTECTED_FIELDS) && ! AuditedWrite::allows(AuditedWrite::STORE)) {
+                throw new ProtectedWriteException('El estado y la revisión del taller se cambian solo mediante StoreAdminService.');
+            }
+        });
     }
 
     public function conversations(): HasMany
@@ -127,20 +152,71 @@ class Store extends Model
         return $this->hasMany(StoreSubscription::class);
     }
 
-    /** Suscripción vigente (activa y dentro de su periodo) en $at. */
+    public function payments(): HasMany
+    {
+        return $this->hasMany(SubscriptionPayment::class);
+    }
+
+    public function auditEvents(): HasMany
+    {
+        return $this->hasMany(StoreAuditEvent::class);
+    }
+
+    public function isPending(): bool
+    {
+        return $this->status === self::STATUS_PENDING;
+    }
+
+    /** Registro aceptado por el superadmin. No implica que el taller opere. */
+    public function isApproved(): bool
+    {
+        return $this->review_decision === self::REVIEW_APPROVED;
+    }
+
+    /** Registro rechazado: terminal (una nueva solicitud crea otro taller). */
+    public function isRejected(): bool
+    {
+        return $this->review_decision === self::REVIEW_REJECTED;
+    }
+
+    /** Suscripción vigente (según la regla activa) en $at. */
     public function hasActiveSubscription(?\DateTimeInterface $at = null): bool
     {
         return $this->subscriptions()->current($at)->exists();
     }
 
+    /** Suscripción vigente respaldada por un pago validado en $at (independiente del flag). */
+    public function hasValidatedSubscription(?\DateTimeInterface $at = null): bool
+    {
+        return $this->subscriptions()->withValidatedPayment()->activeAt($at)->exists();
+    }
+
     /**
-     * El taller puede operar por WhatsApp: estado operativo Y suscripción
-     * vigente (también en demo). Sin esto, su personal no obtiene el
-     * contexto de taller; los datos se conservan y los propietarios no se
-     * ven afectados.
+     * El taller puede operar por WhatsApp.
+     *
+     * Con subscriptions.enforce_payment_rule: demo opera; active opera solo
+     * con suscripción vigente respaldada por un pago validado; pending e
+     * inactive nunca operan.
+     *
+     * Sin el flag (regla anterior): estado operativo Y suscripción vigente
+     * (también en demo).
      */
     public function canOperateWorkshop(?\DateTimeInterface $at = null): bool
     {
+        if (StoreSubscription::enforcesPaymentRule()) {
+            return $this->status === self::STATUS_DEMO
+                || ($this->status === self::STATUS_ACTIVE && $this->hasValidatedSubscription($at));
+        }
+
         return $this->isOperational() && $this->hasActiveSubscription($at);
+    }
+
+    /** Datos de estado para los eventos de auditoría. */
+    public function auditSnapshot(): array
+    {
+        return [
+            'status' => $this->status,
+            'review_decision' => $this->review_decision,
+        ];
     }
 }

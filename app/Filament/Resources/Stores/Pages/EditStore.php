@@ -4,6 +4,7 @@ namespace App\Filament\Resources\Stores\Pages;
 
 use App\Filament\Pages\ManageChats;
 use App\Filament\Resources\Stores\Schemas\StoreWizardForm;
+use App\Filament\Resources\Stores\StoreAdminActions;
 use App\Filament\Resources\Stores\StoreResource;
 use Filament\Actions\DeleteAction;
 use Filament\Actions\ViewAction;
@@ -26,6 +27,7 @@ class EditStore extends EditRecord
         return [
             // El número de WhatsApp es central (plataforma): su prueba de
             // conexión está en Configuración de la plataforma.
+            ...StoreAdminActions::all(),
             ViewAction::make(),
             DeleteAction::make(),
         ];

@@ -138,7 +138,7 @@ describe('suscripción', function () {
         StoreSubscription::create(['store_id' => $store->id, 'starts_at' => now()->subDay(), 'ends_at' => now()->addDays(7), 'notes' => 'Prueba']);
         expect($store->canOperateWorkshop())->toBeTrue();
 
-        $store->update(['status' => 'inactive']);
+        \App\Services\Admin\AuditedWrite::run(\App\Services\Admin\AuditedWrite::STORE, fn () => $store->update(['status' => 'inactive']));
         expect($store->fresh()->canOperateWorkshop())->toBeFalse();
     });
 

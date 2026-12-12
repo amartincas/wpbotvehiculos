@@ -2,6 +2,7 @@
 
 namespace App\Filament\Resources\Stores\Pages;
 
+use App\Filament\Resources\Stores\StoreAdminActions;
 use App\Filament\Resources\Stores\StoreResource;
 use Filament\Actions\EditAction;
 use Filament\Resources\Pages\ViewRecord;
@@ -13,6 +14,7 @@ class ViewStore extends ViewRecord
     protected function getHeaderActions(): array
     {
         return [
+            ...StoreAdminActions::all(),
             EditAction::make(),
         ];
     }

@@ -697,7 +697,8 @@ describe('aislamiento entre talleres', function () {
         \Filament\Facades\Filament::setCurrentPanel(\Filament\Facades\Filament::getPanel('admin'));
         $this->actingAs(\App\Models\User::factory()->create(['store_id' => $this->storeB->id]));
 
-        $this->get(\App\Filament\Resources\WorkOrderResource::getUrl('review', ['draft' => $draft]))->assertNotFound();
+        // Panel solo interno: un usuario de taller no entra (403).
+        $this->get(\App\Filament\Resources\WorkOrderResource::getUrl('review', ['draft' => $draft]))->assertForbidden();
         expect($order->fresh()->revision)->toBe(0);
     });
 });

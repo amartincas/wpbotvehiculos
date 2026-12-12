@@ -134,10 +134,11 @@ it('el taller consulta sus órdenes, vehículos y clientes, y no los de otro tal
 });
 
 it('no puede abrir órdenes, vehículos ni clientes de otro taller por URL', function () {
-    $this->get(WorkOrderResource::getUrl('view', ['record' => $this->orderB]))->assertNotFound();
-    $this->get(WorkOrderResource::getUrl('edit', ['record' => $this->orderB]))->assertNotFound();
-    $this->get(VehicleResource::getUrl('view', ['record' => Vehicle::where('plate', 'BBB222')->sole()]))->assertNotFound();
-    $this->get(CustomerResource::getUrl('view', ['record' => Contact::where('phone', '573007777777')->sole()]))->assertNotFound();
+    // Panel solo interno: un usuario de taller no entra (403) ni siquiera a otro taller.
+    $this->get(WorkOrderResource::getUrl('view', ['record' => $this->orderB]))->assertForbidden();
+    $this->get(WorkOrderResource::getUrl('edit', ['record' => $this->orderB]))->assertForbidden();
+    $this->get(VehicleResource::getUrl('view', ['record' => Vehicle::where('plate', 'BBB222')->sole()]))->assertForbidden();
+    $this->get(CustomerResource::getUrl('view', ['record' => Contact::where('phone', '573007777777')->sole()]))->assertForbidden();
 });
 
 it('agrega el teléfono después y envía el informe con la acción, sin duplicar la orden', function () {

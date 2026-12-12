@@ -4,10 +4,13 @@ namespace App\Http\Controllers;
 
 use App\Jobs\ProcessWhatsAppMessage;
 use App\Models\Store;
+use App\Models\StoreAuditEvent;
 use App\Models\StoreManager;
 use App\Models\User;
 use App\Models\WhatsAppMessage;
 use App\Models\WhatsAppSession;
+use App\Services\Admin\AdminActionException;
+use App\Services\Admin\StoreAdminService;
 use App\Services\WhatsAppService;
 use App\Services\WhatsAppStatusTracker;
 use App\Support\LogContext;
@@ -178,8 +181,8 @@ class WhatsAppController extends Controller
             $textBody = $message['text']['body'] ?? null;
 
             if ($textBody && ($storeUpdate = $this->parseStoreCommand($textBody))
-                && User::where('whatsapp', $fromPhone)->where('is_super_admin', true)->exists()) {
-                $this->handleStoreCommand($fromPhone, $storeUpdate);
+                && ($superAdmin = User::where('whatsapp', $fromPhone)->where('is_super_admin', true)->first())) {
+                $this->handleStoreCommand($fromPhone, $storeUpdate, $superAdmin);
                 return;
             }
         }
@@ -277,7 +280,7 @@ class WhatsAppController extends Controller
      * Formatos soportados:
      *   STORE 2 WHATSAPP 573001234567
      *   STORE 2 NOMBRE Taller X
-     *   STORE 2 DEMO | STORE 2 ACTIVE | STORE 2 INACTIVE
+     *   STORE 2 DEMO <motivo> | STORE 2 ACTIVE | STORE 2 INACTIVE [motivo]
      *   STORE 2 WHATSAPP 573001234567 NOMBRE Taller X
      */
     private function parseStoreCommand(string $text): ?array
@@ -290,8 +293,9 @@ class WhatsAppController extends Controller
         $rest    = trim($matches[2]);
         $updates = [];
 
-        if (preg_match('/^(DEMO|ACTIVE|INACTIVE)$/i', $rest, $sm)) {
+        if (preg_match('/^(DEMO|ACTIVE|INACTIVE)(?:\s+(.+))?$/is', $rest, $sm)) {
             $updates['status'] = strtolower($sm[1]);
+            $updates['status_reason'] = isset($sm[2]) ? trim($sm[2]) : null;
         }
 
         if (preg_match('/WHATSAPP\s+(\d{10,15})/i', $rest, $wm)) {
@@ -305,14 +309,31 @@ class WhatsAppController extends Controller
         return empty($updates) ? null : ['store_id' => $storeId, 'updates' => $updates];
     }
 
-    /** Ejecuta el comando STORE: actualiza el taller indicado y responde por el número central. */
-    private function handleStoreCommand(string $fromPhone, array $command): void
+    /**
+     * Ejecuta el comando STORE: actualiza el taller indicado y responde por el
+     * número central. Los cambios de estado pasan por StoreAdminService (mismas
+     * reglas y auditoría que el panel, origen whatsapp_command).
+     */
+    private function handleStoreCommand(string $fromPhone, array $command, User $superAdmin): void
     {
         $targetStore = Store::find($command['store_id']);
 
         if (!$targetStore) {
             WhatsAppService::sendMessage($fromPhone, "❌ Store #{$command['store_id']} no encontrado.");
             return;
+        }
+
+        $status = $command['updates']['status'] ?? null;
+        $statusReason = $command['updates']['status_reason'] ?? null;
+        unset($command['updates']['status'], $command['updates']['status_reason']);
+
+        if ($status !== null) {
+            try {
+                $this->applyStoreStatusCommand($targetStore, $status, $statusReason, $superAdmin);
+            } catch (AdminActionException $e) {
+                WhatsAppService::sendMessage($fromPhone, "❌ Store #{$targetStore->id}: {$e->getMessage()}");
+                return;
+            }
         }
 
         // WHATSAPP define un encargado (store_managers), no una columna del store.
@@ -335,17 +356,19 @@ class WhatsAppController extends Controller
             }
         }
 
-        $targetStore->update($command['updates']);
+        if ($command['updates'] !== []) {
+            $targetStore->update($command['updates']);
+        }
 
         Log::info('STORE_COMMAND: Store actualizado por superadmin', [
             'store_id' => $targetStore->id,
-            'fields'   => array_keys(array_filter([...$command['updates'], 'manager' => $managerPhone])),
+            'fields'   => array_keys(array_filter([...$command['updates'], 'status' => $status, 'manager' => $managerPhone])),
         ]);
 
         $statusLabels = ['active' => '✅ Activo', 'demo' => '🎯 Demo', 'inactive' => '⏸️ Inactivo'];
         $lines = ["✅ *Store #{$targetStore->id} actualizado:*"];
-        if (isset($command['updates']['status'])) {
-            $lines[] = '🔄 Status: ' . ($statusLabels[$command['updates']['status']] ?? $command['updates']['status']);
+        if ($status !== null) {
+            $lines[] = '🔄 Status: ' . ($statusLabels[$status] ?? $status);
         }
         if (isset($command['updates']['name'])) {
             $lines[] = "🏪 Nombre: {$command['updates']['name']}";
@@ -355,5 +378,18 @@ class WhatsAppController extends Controller
         }
 
         WhatsAppService::sendMessage($fromPhone, implode("\n", $lines));
+    }
+
+    /** ACTIVE → habilitar; INACTIVE → desactivar; DEMO → conceder demo (exige motivo). */
+    private function applyStoreStatusCommand(Store $store, string $status, ?string $reason, User $superAdmin): void
+    {
+        $service = app(StoreAdminService::class);
+        $source = StoreAuditEvent::SOURCE_WHATSAPP_COMMAND;
+
+        match ($status) {
+            'active' => $service->enable($store, $superAdmin, $reason ?: 'Comando STORE por WhatsApp', $source),
+            'inactive' => $service->deactivate($store, $superAdmin, $reason ?: 'Comando STORE por WhatsApp', $source),
+            'demo' => $service->grantDemo($store, $superAdmin, $reason, $source), // sin motivo, el servicio lo rechaza
+        };
     }
 }

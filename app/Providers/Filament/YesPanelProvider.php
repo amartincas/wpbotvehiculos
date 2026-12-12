@@ -2,7 +2,6 @@
 
 namespace App\Providers\Filament;
 
-use App\Filament\Pages\Auth\CustomRegister;
 use App\Filament\Pages\Dashboard;
 use Filament\Http\Middleware\Authenticate;
 use Filament\Http\Middleware\AuthenticateSession;
@@ -28,8 +27,8 @@ class YesPanelProvider extends PanelProvider
             ->default()
             ->id('admin')
             ->path('')
+            // Panel interno: sin registro público (solo el superadmin entra).
             ->login()
-            ->registration(CustomRegister::class)
             ->colors([
                 'primary' => Color::Amber,
             ])

@@ -6,6 +6,8 @@ use App\Filament\Resources\Stores\Pages\CreateStore;
 use App\Filament\Resources\Stores\Pages\EditStore;
 use App\Filament\Resources\Stores\Pages\ListStores;
 use App\Filament\Resources\Stores\Pages\ViewStore;
+use App\Filament\Resources\Stores\RelationManagers\AuditEventsRelationManager;
+use App\Filament\Resources\Stores\RelationManagers\PaymentsRelationManager;
 use App\Filament\Resources\Stores\RelationManagers\SubscriptionsRelationManager;
 use App\Filament\Resources\Stores\Schemas\StoreForm;
 use App\Filament\Resources\Stores\Schemas\StoreInfolist;
@@ -38,18 +40,31 @@ class StoreResource extends Resource
         return $query;
     }
 
-    /**
-     * Los talleres se dan de alta por registro público (inactivos) o
-     * por el superadmin. Un usuario de restaurante no crea ni borra stores.
-     */
+    /** Solicitudes pendientes de revisión. */
+    public static function getNavigationBadge(): ?string
+    {
+        $pending = Store::where('status', Store::STATUS_PENDING)->whereNull('review_decision')->count();
+
+        return $pending > 0 ? (string) $pending : null;
+    }
+
+    public static function getNavigationBadgeColor(): ?string
+    {
+        return 'warning';
+    }
+
+    /** Solo el superadmin da de alta talleres (nacen pendientes, vía StoreAdminService). */
     public static function canCreate(): bool
     {
         return (bool) Auth::user()?->is_super_admin;
     }
 
+    /** Un taller con pagos o historial de auditoría no se borra (la auditoría es permanente). */
     public static function canDelete(Model $record): bool
     {
-        return (bool) Auth::user()?->is_super_admin;
+        return (bool) Auth::user()?->is_super_admin
+            && ! $record->payments()->exists()
+            && ! $record->auditEvents()->exists();
     }
 
     public static function canDeleteAny(): bool
@@ -71,6 +86,8 @@ class StoreResource extends Resource
     {
         return [
             SubscriptionsRelationManager::class,
+            PaymentsRelationManager::class,
+            AuditEventsRelationManager::class,
         ];
     }
 

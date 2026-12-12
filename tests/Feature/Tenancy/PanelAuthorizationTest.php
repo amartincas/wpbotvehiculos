@@ -1,6 +1,5 @@
 <?php
 
-use App\Filament\Pages\Auth\CustomRegister;
 use App\Filament\Resources\Stores\StoreResource;
 use App\Livewire\WhatsAppChatCenter;
 use App\Models\Store;
@@ -23,11 +22,17 @@ describe('acceso al panel', function () {
         expect($user->canAccessPanel(Filament::getPanel('admin')))->toBeTrue();
     });
 
-    it('permite a usuarios de stores activos o demo', function (string $status) {
+    it('bloquea a usuarios de taller aunque su store esté activo o demo (panel solo interno)', function (string $status) {
         $user = User::factory()->create(['store_id' => Store::factory()->create(['status' => $status])->id]);
 
-        expect($user->canAccessPanel(Filament::getPanel('admin')))->toBeTrue();
+        expect($user->canAccessPanel(Filament::getPanel('admin')))->toBeFalse();
     })->with(['active', 'demo']);
+
+    it('responde 403 a un usuario de taller activo que intenta entrar', function () {
+        $this->actingAs(User::factory()->create(['store_id' => Store::factory()->create(['status' => 'active'])->id]));
+
+        $this->get('/')->assertForbidden();
+    });
 
     it('bloquea usuarios de stores inactivos y sin store', function () {
         $inactive = User::factory()->create(['store_id' => Store::factory()->inactive()->create()->id]);
@@ -45,22 +50,11 @@ describe('acceso al panel', function () {
 });
 
 describe('registro público', function () {
-    it('crea el store inactivo y no deja sesión abierta', function () {
-        Livewire::test(CustomRegister::class)
-            ->fillForm([
-                'name' => 'Dueña',
-                'email' => 'duena@example.com',
-                'store_name' => 'Arepas Doña Ana',
-                'password' => 'password-segura-123',
-                'passwordConfirmation' => 'password-segura-123',
-            ])
-            ->call('register')
-            ->assertHasNoFormErrors()
-            ->assertRedirect(Filament::getLoginUrl());
+    it('está deshabilitado: no existe la ruta ni la página de registro', function () {
+        expect(\Illuminate\Support\Facades\Route::has('filament.admin.auth.register'))->toBeFalse()
+            ->and(Filament::getPanel('admin')->hasRegistration())->toBeFalse();
 
-        $store = Store::where('name', 'Arepas Doña Ana')->firstOrFail();
-        expect($store->status)->toBe('inactive');
-        $this->assertGuest();
+        $this->get('/register')->assertNotFound();
     });
 
     it('un store creado sin estado explícito nace inactivo', function () {
@@ -164,48 +158,8 @@ describe('formulario del store (columnas wa_* heredadas)', function () {
         $other = Store::factory()->create();
         $this->actingAs(User::factory()->create(['store_id' => $own->id]));
 
-        $this->get(StoreResource::getUrl('edit', ['record' => $other]))->assertNotFound();
-    });
-});
-
-describe('suscripciones del taller (gestión manual)', function () {
-    beforeEach(function () {
-        $this->store = Store::factory()->create();
-    });
-
-    it('el superadmin registra un periodo de suscripción desde el taller', function () {
-        $admin = User::factory()->create(['is_super_admin' => true]);
-        $this->actingAs($admin);
-
-        Livewire::test(\App\Filament\Resources\Stores\RelationManagers\SubscriptionsRelationManager::class, [
-            'ownerRecord' => $this->store,
-            'pageClass' => \App\Filament\Resources\Stores\Pages\EditStore::class,
-        ])
-            ->callAction(\Filament\Actions\Testing\TestAction::make('create')->table(), [
-                'starts_at' => now()->subDay()->toDateTimeString(),
-                'ends_at' => now()->addMonth()->toDateTimeString(),
-                'status' => 'active',
-                'notes' => 'Pago manual enero',
-            ])
-            ->assertHasNoFormErrors();
-
-        $subscription = $this->store->subscriptions()->first();
-        expect($subscription)->not->toBeNull()
-            ->and($subscription->created_by_user_id)->toBe($admin->id)
-            ->and($this->store->fresh()->canOperateWorkshop())->toBeTrue();
-    });
-
-    it('el usuario del taller ve sus periodos pero no puede crearlos ni editarlos', function () {
-        \App\Models\StoreSubscription::create(['store_id' => $this->store->id, 'starts_at' => now()->subDay(), 'ends_at' => now()->addMonth()]);
-        $this->actingAs(User::factory()->create(['store_id' => $this->store->id]));
-
-        Livewire::test(\App\Filament\Resources\Stores\RelationManagers\SubscriptionsRelationManager::class, [
-            'ownerRecord' => $this->store,
-            'pageClass' => \App\Filament\Resources\Stores\Pages\EditStore::class,
-        ])
-            ->assertCanSeeTableRecords($this->store->subscriptions)
-            ->assertActionHidden(\Filament\Actions\Testing\TestAction::make('create')->table())
-            ->assertActionHidden(\Filament\Actions\Testing\TestAction::make('edit')->table($this->store->subscriptions->first()));
+        // El panel es solo interno: el usuario de taller ni siquiera entra.
+        $this->get(StoreResource::getUrl('edit', ['record' => $other]))->assertForbidden();
     });
 });
 

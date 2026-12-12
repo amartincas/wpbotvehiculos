@@ -6,7 +6,6 @@ use Filament\Forms\Components\Select;
 use Filament\Forms\Components\Textarea;
 use Filament\Schemas\Components\Utilities\Get;
 use Filament\Schemas\Schema;
-use Illuminate\Support\Facades\Auth;
 
 class StoreWizardForm
 {
@@ -49,22 +48,8 @@ class StoreWizardForm
                     })
                     ->reactive(),
 
-                // =====================================================
-                // Estado del Store
-                // =====================================================
-                \Filament\Forms\Components\Select::make('status')
-                    ->label('Estado del Store')
-                    ->options([
-                        'active'   => '✅ Activo',
-                        'inactive' => '⏸️ Inactivo',
-                        'demo'     => '🎯 Demo',
-                    ])
-                    ->default('active')
-                    ->required()
-                    // Solo el superadmin activa/desactiva stores.
-                    ->visible(fn () => (bool) Auth::user()?->is_super_admin)
-                    ->helperText('Inactivo: el bot deja de atender y el panel queda sin acceso para el negocio.')
-                    ->columnSpanFull(),
+                // El estado no se edita aquí: solo con las acciones
+                // auditadas del taller (StoreAdminService).
 
                 StoreOperationsSections::managers(),
             ]);
