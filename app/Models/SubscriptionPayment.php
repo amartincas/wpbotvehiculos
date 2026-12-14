@@ -149,6 +149,12 @@ class SubscriptionPayment extends Model
         return $this->hasOne(StoreSubscription::class);
     }
 
+    /** Comprobante de WhatsApp desde el que se registró (si lo hubo). */
+    public function receipt(): HasOne
+    {
+        return $this->hasOne(PaymentReceipt::class);
+    }
+
     public function replaces(): BelongsTo
     {
         return $this->belongsTo(self::class, 'replaces_payment_id');

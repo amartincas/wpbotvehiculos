@@ -3,17 +3,16 @@
 namespace App\Services\Registration;
 
 use App\Models\Store;
-use App\Models\WhatsAppMessage;
 use App\Models\WhatsAppTemplate;
 use App\Services\Conversations\ConversationContext;
-use App\Services\WhatsAppService;
 use Illuminate\Support\Facades\Log;
 
 /**
  * Aviso al solicitante de que su registro de taller (hecho por WhatsApp)
- * fue APROBADO. Se envía después del commit de la aprobación y nunca la
- * condiciona: sin plantilla aprobada no se envía nada; un fallo de Meta solo
- * se registra.
+ * fue APROBADO (no activo). Se envía después del commit de la aprobación y
+ * nunca la condiciona: texto libre si su ventana de 24 h está abierta; si
+ * no, plantilla aprobada; sin ninguna de las dos no se envía nada. Un fallo
+ * de Meta solo se registra (RegistrantNotifier).
  *
  * Solo para talleres con registered_by_contact_id (registro por WhatsApp);
  * los creados desde el panel u otra vía no reciben este aviso.
@@ -37,6 +36,8 @@ class RegistrationApprovalNotifier
     public const SUGGESTED_BODY = 'Hola {{1}}, el registro del taller {{2}} fue aprobado. '
         . 'El taller todavía no está habilitado para operar: se habilitará cuando se complete el pago de la suscripción correspondiente.';
 
+    public function __construct(private readonly RegistrantNotifier $registrant) {}
+
     public function notify(Store $store): string
     {
         try {
@@ -50,46 +51,41 @@ class RegistrationApprovalNotifier
 
     private function send(Store $store): string
     {
-        $contact = $store->registered_by_contact_id ? $store->registeredBy()->first() : null;
+        $contact = $this->registrant->recipient($store);
 
         if ($contact === null) {
             return self::NOT_WHATSAPP_REGISTRATION;
         }
 
-        $template = WhatsAppTemplate::approvedFor(WhatsAppTemplate::PURPOSE_REGISTRATION_APPROVED);
+        $outcome = $this->registrant->deliver(
+            $store,
+            $contact->isRegisteredOwner() ? ConversationContext::owner() : ConversationContext::guest(),
+            self::freeText($store, (string) $contact->name),
+            WhatsAppTemplate::PURPOSE_REGISTRATION_APPROVED,
+            ['store_name' => (string) $store->name, 'city' => (string) $store->city, 'person_name' => (string) $contact->name],
+        );
 
-        // Operativa: solo utility (el modelo ya lo exige al guardar; se verifica de nuevo al enviar).
-        if ($template === null || $template->type !== WhatsAppTemplate::PURPOSES[WhatsAppTemplate::PURPOSE_REGISTRATION_APPROVED]) {
+        if (RegistrantNotifier::wasSent($outcome)) {
+            Log::info('REGISTRATION_APPROVED_NOTIFIED', ['store_id' => $store->id, 'channel' => $outcome]);
+
+            return self::SENT;
+        }
+
+        if ($outcome === RegistrantNotifier::TEMPLATE_UNAVAILABLE) {
             Log::info('REGISTRATION_APPROVED_TEMPLATE_UNAVAILABLE', ['store_id' => $store->id]);
 
             return self::TEMPLATE_UNAVAILABLE;
         }
 
-        $fields = [
-            'store_name' => (string) $store->name,
-            'city' => (string) $store->city,
-            'person_name' => (string) $contact->name,
-        ];
-        $map = $template->parameters_map ?? [];
-        ksort($map);
-        $variables = array_values(array_map(fn ($key) => trim($fields[$key] ?? '') ?: '-', $map));
-
-        $message = WhatsAppMessage::create([
-            ...($contact->isRegisteredOwner() ? ConversationContext::owner() : ConversationContext::guest())->attributes(),
-            'customer_phone' => $contact->phone,
-            'role' => 'assistant',
-            'content' => $template->body_preview ?: "[Plantilla {$template->name}]",
-        ]);
-
-        if (WhatsAppService::sendTemplateMessage($contact->phone, $template->name, $template->language, $variables, $message->id)) {
-            Log::info('REGISTRATION_APPROVED_NOTIFIED', ['store_id' => $store->id]);
-
-            return self::SENT;
-        }
-
-        $message->update(['delivery_status' => 'failed']);
         Log::warning('REGISTRATION_APPROVED_NOT_DELIVERED', ['store_id' => $store->id, 'error' => 'send_failed']);
 
         return self::SEND_FAILED;
+    }
+
+    /** Texto dentro de la ventana de 24 h: mismo contenido que la plantilla sugerida. */
+    public static function freeText(Store $store, string $personName): string
+    {
+        return 'Hola ' . (trim($personName) ?: 'responsable') . ", el registro del taller {$store->name} fue aprobado. "
+            . 'El taller todavía no está habilitado para operar: se habilitará cuando se complete el pago de la suscripción correspondiente.';
     }
 }

@@ -7,6 +7,7 @@ use App\Models\Store;
 use App\Models\StoreManager;
 use App\Services\AI\Providers\AIProviderInterface;
 use App\Services\AI\Tools\AgentTools;
+use App\Services\AI\Tools\DeliversOwnReply;
 use App\Services\AI\Tools\GuestTools;
 use App\Services\AI\Tools\OwnerTools;
 use App\Services\AI\Tools\WorkshopTools;
@@ -66,7 +67,17 @@ class ConversationAgent
         // dar por enviado lo que no llegó.
         $notice = $tools?->finish();
 
-        return $notice === null ? $reply : new AgentReply(trim($reply->text . "\n\n" . $notice), $reply->toolCalls, $reply->provider);
+        if ($notice !== null) {
+            return new AgentReply(trim($reply->text . "\n\n" . $notice), $reply->toolCalls, $reply->provider);
+        }
+
+        // La tool ya entregó la respuesta (p. ej. la vista previa con botones):
+        // el texto de la IA no se envía.
+        if ($tools instanceof DeliversOwnReply && $tools->deliveredOwnReply()) {
+            return new AgentReply($reply->text, $reply->toolCalls, $reply->provider, silent: true);
+        }
+
+        return $reply;
     }
 
     private function loop(array $messages, ?AgentTools $tools): AgentReply

@@ -13,6 +13,7 @@ use App\Services\Conversations\ContextResolver;
 use App\Services\Conversations\ConversationContext;
 use App\Services\Conversations\InboundMessage;
 use App\Services\WhatsAppService;
+use App\Services\Billing\PaymentReceiptIntake;
 use App\Services\Registration\RegistrationButtonHandler;
 use App\Services\Workshop\WorkshopButtonHandler;
 use App\Support\LogContext;
@@ -58,6 +59,7 @@ class ProcessWhatsAppMessage implements ShouldQueue
         public ?string $messageType = null,
         public ?string $mediaId = null,
         public ?string $replyId = null,
+        public ?string $mimeType = null,
     ) {}
 
     /**
@@ -144,6 +146,15 @@ class ProcessWhatsAppMessage implements ShouldQueue
             // sobre el borrador de la sesión del remitente.
             if (RegistrationButtonHandler::handles($this->replyId)) {
                 app(RegistrationButtonHandler::class)->handle($this->from, $this->replyId, $this->phoneId);
+
+                return;
+            }
+
+            // Imagen o documento: solo se atiende como comprobante de pago de
+            // un taller en registro, sin IA (PaymentReceiptIntake decide a qué
+            // taller pertenece según el remitente). Otros casos se ignoran.
+            if (PaymentReceiptIntake::handles($this->messageType)) {
+                app(PaymentReceiptIntake::class)->handle($this->from, $this->messageType, $this->mediaId, $this->mimeType, $this->phoneId);
 
                 return;
             }
@@ -246,6 +257,12 @@ class ProcessWhatsAppMessage implements ShouldQueue
         $history = $this->history($context);
         $this->saveMessage($context, 'user', $body);
 
+        // «Confirmar» (u otra opción) ESCRITO con una vista previa de registro
+        // vigente: no confirma nada; se reenvía la vista previa con sus botones.
+        if ($context->type === ConversationContext::GUEST && app(RegistrationButtonHandler::class)->answerTypedChoice($this->from, $body)) {
+            return;
+        }
+
         try {
             $reply = $agent->reply($context, $this->from, $history, $body, $message->wamid);
         } catch (AIProviderException $e) {
@@ -267,7 +284,13 @@ class ProcessWhatsAppMessage implements ShouldQueue
             'provider' => $reply->provider,
             'reply_length' => mb_strlen($reply->text),
             'tools' => $reply->toolCalls,
+            'silent' => $reply->silent,
         ]);
+
+        // Una tool ya entregó la respuesta (vista previa con botones).
+        if ($reply->silent) {
+            return;
+        }
 
         $this->reply($context, $reply->text !== '' ? $reply->text : '¿Me repites, por favor? No logré procesar tu mensaje.');
     }

@@ -6,6 +6,7 @@ use App\Models\Store;
 use App\Models\StoreAuditEvent;
 use App\Models\User;
 use App\Services\Registration\RegistrationApprovalNotifier;
+use App\Services\Registration\WorkshopActivationNotifier;
 use Illuminate\Support\Facades\DB;
 
 /**
@@ -102,8 +103,9 @@ class StoreAdminService
     public function grantDemo(Store $store, User $actor, ?string $reason, string $source = StoreAuditEvent::SOURCE_PANEL): Store
     {
         $reason = $this->requireReason($reason, 'Indique el motivo para conceder demo.');
+        $wasOperable = WorkshopActivationNotifier::operable($store);
 
-        return $this->transition($store, $actor, $source, $reason, function (Store $locked) {
+        return WorkshopActivationNotifier::afterCommit($wasOperable, $this->transition($store, $actor, $source, $reason, function (Store $locked) {
             $this->assertApproved($locked);
 
             if (! in_array($locked->status, [Store::STATUS_PENDING, Store::STATUS_INACTIVE], true)) {
@@ -113,13 +115,15 @@ class StoreAdminService
             $locked->status = Store::STATUS_DEMO;
 
             return [StoreAuditEvent::STORE_DEMO_GRANTED, []];
-        });
+        }));
     }
 
     /** Habilita (active). Exige suscripción vigente respaldada por un pago validado. */
     public function enable(Store $store, User $actor, ?string $reason = null, string $source = StoreAuditEvent::SOURCE_PANEL): Store
     {
-        return $this->transition($store, $actor, $source, $reason, function (Store $locked) {
+        $wasOperable = WorkshopActivationNotifier::operable($store);
+
+        return WorkshopActivationNotifier::afterCommit($wasOperable, $this->transition($store, $actor, $source, $reason, function (Store $locked) {
             $this->assertApproved($locked);
 
             if (! in_array($locked->status, [Store::STATUS_PENDING, Store::STATUS_INACTIVE, Store::STATUS_DEMO], true)) {
@@ -133,8 +137,9 @@ class StoreAdminService
             $locked->status = Store::STATUS_ACTIVE;
 
             return [StoreAuditEvent::STORE_STATUS_CHANGED, []];
-        });
+        }));
     }
+
 
     /** Desactiva. No toca suscripciones ni encargados. */
     public function deactivate(Store $store, User $actor, ?string $reason, string $source = StoreAuditEvent::SOURCE_PANEL): Store

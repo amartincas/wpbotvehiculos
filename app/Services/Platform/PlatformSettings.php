@@ -193,6 +193,18 @@ final class PlatformSettings
     }
 
     /**
+     * Instrucciones de pago de la suscripción (precio y medios) que el bot
+     * envía tras registrar un taller. Las escribe el superadmin en el panel;
+     * null si no están configuradas (no hay valor por defecto).
+     */
+    public static function workshopPaymentInstructions(): ?string
+    {
+        $text = trim((string) WhatsAppPlatformSetting::current()->workshop_payment_instructions);
+
+        return $text === '' ? null : $text;
+    }
+
+    /**
      * API key de OpenAI para transcribir audio (Whisper solo existe en
      * OpenAI). Nunca se envía a OpenAI la key de otro proveedor: si el
      * primario efectivo no es OpenAI se usa el primario del .env cuando

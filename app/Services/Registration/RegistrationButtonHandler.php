@@ -5,8 +5,10 @@ namespace App\Services\Registration;
 use App\Models\Store;
 use App\Models\WhatsAppMessage;
 use App\Services\Conversations\ConversationContext;
+use App\Services\Platform\PlatformSettings;
 use App\Services\WhatsAppService;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Str;
 
 /**
  * Botones del registro de talleres por WhatsApp, atendidos SIN IA:
@@ -22,6 +24,12 @@ class RegistrationButtonHandler
 {
     public const NOT_AVAILABLE = 'Esa opción de registro ya no está disponible.';
     public const PREVIEW_FAILED_NOTICE = 'No pude enviarte la vista previa del registro. Escríbeme de nuevo en unos minutos.';
+
+    /** Encabezado al reenviar la vista previa cuando el usuario ESCRIBE una opción en vez de pulsarla. */
+    public const TYPED_CHOICE_LEAD = '👇 Para continuar pulsa uno de los botones de este mensaje. Escribir «Confirmar», «Corregir» o «Cancelar» no cambia la solicitud.';
+
+    /** Opciones escritas que se interpretan como intento de usar los botones (sin tildes ni signos). */
+    private const TYPED_CHOICES = ['confirmar', 'confirmo', 'corregir', 'cancelar', 'si', 'no', 'ok', 'si confirmo', 'confirmar registro', 'corregir registro', 'cancelar registro'];
 
     public function __construct(
         private readonly WorkshopRegistrationService $registrations,
@@ -81,9 +89,9 @@ class RegistrationButtonHandler
      * usuario: comunicar el fallo es responsabilidad de quien llama (un único
      * aviso por fallo).
      */
-    public function sendPreview(array $draft, string $phone): bool
+    public function sendPreview(array $draft, string $phone, ?string $lead = null): bool
     {
-        $body = $this->registrations->previewText($draft);
+        $body = ($lead !== null ? $lead . "\n\n" : '') . $this->registrations->previewText($draft);
         $message = $this->save(ConversationContext::guest(), $phone, 'assistant', $body);
 
         if (WhatsAppService::sendButtons($phone, $body, $this->registrations->buttons($draft), $message->id)) {
@@ -96,6 +104,42 @@ class RegistrationButtonHandler
         return false;
     }
 
+    /**
+     * El usuario ESCRIBIÓ una opción («Confirmar», «sí»…) con una vista previa
+     * vigente: no se confirma ni se cambia nada (la decisión es solo con
+     * botón). Se reenvía la MISMA vista previa (mismo nonce y versión) con
+     * una indicación, en un único mensaje. Devuelve false si el texto no es
+     * una opción o no hay vista previa por decidir (lo atiende la IA).
+     */
+    public function answerTypedChoice(string $phone, ?string $text): bool
+    {
+        if (! self::isTypedChoice($text)) {
+            return false;
+        }
+
+        $draft = $this->registrations->draftFor($phone);
+
+        if ($draft === null || $draft['status'] !== WorkshopRegistrationService::STATUS_PROPOSED) {
+            return false;
+        }
+
+        $delivered = $this->sendPreview($draft, $phone, self::TYPED_CHOICE_LEAD);
+        $this->log(null, 'typed', $delivered ? 'preview_resent' : 'preview_failed');
+
+        if (! $delivered) {
+            $this->reply(ConversationContext::guest(), $phone, self::PREVIEW_FAILED_NOTICE);
+        }
+
+        return true;
+    }
+
+    public static function isTypedChoice(?string $text): bool
+    {
+        $normalized = trim((string) preg_replace('/\s+/', ' ', (string) preg_replace('/[^a-z\s]/', '', Str::lower(Str::ascii((string) $text)))));
+
+        return in_array($normalized, self::TYPED_CHOICES, true);
+    }
+
     /** @return array{0: string, 1: string} */
     private function confirm(string $from, array $button, ?string $wamid): array
     {
@@ -106,7 +150,25 @@ class RegistrationButtonHandler
         }
 
         return ['registered', "✅ Recibimos la solicitud de registro del taller «{$result->store->name}» ({$result->store->city}).\n"
-            . 'Queda pendiente de revisión por el equipo de la plataforma; todavía no está activo. Te avisaremos por aquí cuando sea revisada.'];
+            . 'Queda pendiente de revisión por el equipo de la plataforma; todavía no está activo. Te avisaremos por aquí cuando sea revisada.'
+            . "\n\n" . self::paymentInstructionsText()];
+    }
+
+    /**
+     * Instrucciones de pago tras registrar: el texto lo define el superadmin
+     * en Configuración de la plataforma (precio y medios). Sin texto
+     * configurado no se mencionan precios ni se pide el comprobante.
+     */
+    public static function paymentInstructionsText(): string
+    {
+        $instructions = PlatformSettings::workshopPaymentInstructions();
+
+        if ($instructions === null) {
+            return 'El equipo de la plataforma te enviará por aquí las instrucciones de pago de la suscripción para activar el taller.';
+        }
+
+        return "💳 *Pago de la suscripción*\n{$instructions}\n\n"
+            . 'Cuando pagues, envía por aquí la foto o el PDF del comprobante. El equipo lo revisará: el pago no se valida ni el taller se activa automáticamente.';
     }
 
     /** @return array{0: string, 1: string} */

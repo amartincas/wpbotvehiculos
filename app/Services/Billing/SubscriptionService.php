@@ -10,6 +10,7 @@ use App\Models\User;
 use App\Services\Admin\AdminActionException;
 use App\Services\Admin\AuditedWrite;
 use App\Services\Admin\StoreAdminService;
+use App\Services\Registration\WorkshopActivationNotifier;
 use Carbon\CarbonImmutable;
 use Carbon\CarbonInterface;
 use Illuminate\Database\QueryException;
@@ -100,7 +101,11 @@ class SubscriptionService
     /**
      * Registra un pago recibido con la copia del plan.
      *
-     * @param  array{plan_code: string, amount: mixed, currency?: ?string, method: string, reference?: ?string, received_at: mixed, notes?: ?string, replaces_payment_id?: ?int}  $data
+     * Con receipt_id, el pago se registra DESDE ese comprobante de WhatsApp:
+     * debe ser de este taller y estar pendiente; queda vinculado en la misma
+     * transacción. El pago nace igualmente en estado recibido (sin validar).
+     *
+     * @param  array{plan_code: string, amount: mixed, currency?: ?string, method: string, reference?: ?string, received_at: mixed, notes?: ?string, replaces_payment_id?: ?int, receipt_id?: ?int}  $data
      */
     public function recordPayment(Store $store, array $data, User $actor, bool $confirmDuplicate = false): SubscriptionPayment
     {
@@ -168,8 +173,12 @@ class SubscriptionService
             throw new DuplicatePaymentWarning('Ya hay un pago sin referencia del mismo monto y fecha. Confirme que no es un duplicado para continuar.');
         }
 
+        $receiptId = filled($data['receipt_id'] ?? null) ? (int) $data['receipt_id'] : null;
+
         try {
-            return AuditedWrite::run(AuditedWrite::PAYMENT, fn () => DB::transaction(function () use ($store, $actor, $plan, $planCode, $amount, $currency, $method, $reference, $receivedAt, $data, $replacesId, $possibleDuplicate) {
+            return AuditedWrite::run(AuditedWrite::PAYMENT, fn () => DB::transaction(function () use ($store, $actor, $plan, $planCode, $amount, $currency, $method, $reference, $receivedAt, $data, $replacesId, $possibleDuplicate, $receiptId) {
+                $receipt = $receiptId !== null ? app(PaymentReceiptService::class)->lockPendingFor($store, $receiptId) : null;
+
                 $payment = SubscriptionPayment::create([
                     'store_id' => $store->id,
                     'plan_code' => $planCode,
@@ -188,6 +197,10 @@ class SubscriptionService
                 $after = $payment->auditSnapshot();
                 if ($possibleDuplicate) {
                     $after['duplicate_warning_acknowledged'] = true;
+                }
+                if ($receipt !== null) {
+                    app(PaymentReceiptService::class)->markLinked($receipt, $payment, $actor);
+                    $after['receipt_id'] = $receipt->id;
                 }
 
                 StoreAuditEvent::record($store->id, StoreAuditEvent::SUBJECT_PAYMENT, $payment->id, StoreAuditEvent::PAYMENT_RECORDED,
@@ -277,6 +290,8 @@ class SubscriptionService
      */
     public function activate(Store $store, SubscriptionPayment $payment, User $actor, bool $enableStore = false): StoreSubscription
     {
+        $wasOperable = WorkshopActivationNotifier::operable($store);
+
         $subscription = AuditedWrite::run([AuditedWrite::SUBSCRIPTION, AuditedWrite::STORE], fn () => DB::transaction(function () use ($store, $payment, $actor, $enableStore) {
             $lockedStore = Store::whereKey($store->getKey())->lockForUpdate()->firstOrFail();
 
@@ -318,6 +333,11 @@ class SubscriptionService
         }));
 
         $store->refresh();
+
+        // Taller que pasa a operar con esta suscripción (p. ej. ya estaba
+        // activo con la anterior vencida): aviso tras el commit, sin duplicar
+        // el de enable() si también se habilitó (mismo disparador).
+        WorkshopActivationNotifier::afterCommit($wasOperable, $store);
 
         return $subscription;
     }

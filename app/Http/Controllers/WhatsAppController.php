@@ -189,11 +189,14 @@ class WhatsAppController extends Controller
         }
 
         // Tipos procesados por el job: text, audio/voice, respuestas
-        // interactivas (botones/listas) y botones de plantilla. Ubicación,
-        // imagen, documento, etc. aún no tienen flujo: se registran y no se procesan.
+        // interactivas (botones/listas), botones de plantilla e imagen /
+        // documento (solo como comprobante de pago de un taller en registro;
+        // lo decide el job). Ubicación y otros tipos aún no tienen flujo: se
+        // registran y no se procesan.
         $body = null;
         $mediaId = null;
         $replyId = null;
+        $mimeType = null;
 
         switch ($type) {
             case 'text':
@@ -204,6 +207,13 @@ class WhatsAppController extends Controller
             case 'voice':
                 // Body vacío: el job transcribe.
                 $mediaId = $message[$type]['id'] ?? null;
+                break;
+
+            case 'image':
+            case 'document':
+                // El pie de foto no se usa: el archivo solo se trata como comprobante.
+                $mediaId = $message[$type]['id'] ?? null;
+                $mimeType = $message[$type]['mime_type'] ?? null;
                 break;
 
             case 'interactive':
@@ -235,7 +245,7 @@ class WhatsAppController extends Controller
             return;
         }
 
-        ProcessWhatsAppMessage::dispatch($fromPhone, $body, $phoneId, $type, $mediaId, $replyId);
+        ProcessWhatsAppMessage::dispatch($fromPhone, $body, $phoneId, $type, $mediaId, $replyId, $mimeType);
 
         Log::info('WhatsApp message queued for processing', ['message_id' => $phoneId, 'type' => $type]);
     }

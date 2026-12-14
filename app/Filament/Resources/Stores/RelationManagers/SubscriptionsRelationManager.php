@@ -27,13 +27,18 @@ class SubscriptionsRelationManager extends RelationManager
 {
     protected static string $relationship = 'subscriptions';
 
-    protected static ?string $title = 'Suscripción';
+    protected static ?string $title = 'Suscripciones';
 
     public function table(Table $table): Table
     {
         $tz = SubscriptionService::billingTimezone();
 
         return $table
+            ->description('Una suscripción se crea SOLO desde un pago validado y libre (pestaña «Pagos»): «Activar suscripción» calcula el periodo. Marque «Habilitar el taller» para que pase a activo en la misma operación. Requiere el registro aprobado.')
+            ->emptyStateHeading('Sin suscripciones')
+            ->emptyStateDescription(fn (): string => $this->store()->isApproved()
+                ? 'Registre y valide un pago en la pestaña «Pagos»; luego pulse «Activar suscripción».'
+                : 'Primero apruebe el registro del taller («Aprobar registro»).')
             ->defaultSort('ends_at', 'desc')
             ->columns([
                 TextColumn::make('id')->label('#'),

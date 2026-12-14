@@ -29,6 +29,29 @@ class WhatsAppService
     public const MAX_ROW_DESCRIPTION = 72;
     public const MAX_INTERACTIVE_BODY = 1024;
 
+    /**
+     * Clase del último fallo de envío (ver lastSendFailure()):
+     * - RETRYABLE: Meta respondió y NO aceptó el mensaje por una causa
+     *   temporal (429, código de limitación o error marcado transitorio).
+     *   Repetir no puede duplicarlo: no se emitió WAMID.
+     * - PERMANENT: Meta lo rechazó de forma definitiva (4xx) o falta
+     *   configurar el número central. Repetir no cambiaría el resultado.
+     * - UNCERTAIN: sin respuesta (timeout, red) o 5xx sin error de Meta:
+     *   Meta pudo haberlo aceptado. Repetir podría duplicar el mensaje.
+     */
+    public const FAILURE_RETRYABLE = 'retryable';
+    public const FAILURE_PERMANENT = 'permanent';
+    public const FAILURE_UNCERTAIN = 'uncertain';
+
+    /** Id de medio de Meta aceptado para descargar (forma el nombre del archivo). */
+    public const MEDIA_ID_PATTERN = '/^[A-Za-z0-9_-]{1,128}$/';
+
+    /** Códigos de error de Meta por limitación de tasa (el mensaje no se procesó). */
+    private const THROTTLING_CODES = [4, 80007, 130429, 131056];
+
+    /** @var array{kind: string, detail: string}|null */
+    private static ?array $lastSendFailure = null;
+
     /** URL base de la Graph API (versión global de la Meta App). */
     public static function graphUrl(string $path): string
     {
@@ -181,7 +204,11 @@ class WhatsAppService
      */
     private static function send(string $to, array $message, string $operation, ?int $messageId = null, array $logContext = []): bool
     {
+        self::$lastSendFailure = null;
+
         if (!self::ensureCredentials($operation)) {
+            self::$lastSendFailure = ['kind' => self::FAILURE_PERMANENT, 'detail' => 'Número central de WhatsApp sin configurar.'];
+
             if ($messageId !== null) {
                 WhatsAppStatusTracker::setStatusForMessage($messageId, 'failed');
             }
@@ -210,6 +237,8 @@ class WhatsAppService
                     WhatsAppStatusTracker::setStatusForMessage($messageId, 'failed');
                 }
 
+                self::$lastSendFailure = self::classifyFailure($response);
+
                 Log::warning('WhatsApp send failed', [
                     'operation' => $operation,
                     'message_id' => $messageId,
@@ -235,6 +264,8 @@ class WhatsAppService
                 WhatsAppStatusTracker::setStatusForMessage($messageId, 'failed');
             }
 
+            self::$lastSendFailure = ['kind' => self::FAILURE_UNCERTAIN, 'detail' => 'Sin respuesta de Meta (' . class_basename($e) . ').'];
+
             Log::error('WhatsApp send error', [
                 'operation' => $operation,
                 'message_id' => $messageId,
@@ -243,6 +274,35 @@ class WhatsAppService
 
             return false;
         }
+    }
+
+    /**
+     * Fallo del último envío de ESTE proceso (null si tuvo éxito). Solo
+     * metadatos (HTTP y código de Meta), nunca destinatario ni contenido.
+     *
+     * @return array{kind: string, detail: string}|null
+     */
+    public static function lastSendFailure(): ?array
+    {
+        return self::$lastSendFailure;
+    }
+
+    /** @return array{kind: string, detail: string} */
+    private static function classifyFailure(\Illuminate\Http\Client\Response $response): array
+    {
+        $status = $response->status();
+        $error = $response->json('error');
+        $code = is_array($error) ? (int) ($error['code'] ?? 0) : 0;
+        $detail = "HTTP {$status}" . ($code ? ", código Meta {$code}" : '') . '.';
+
+        $kind = match (true) {
+            $status === 429, in_array($code, self::THROTTLING_CODES, true) => self::FAILURE_RETRYABLE,
+            is_array($error) && ($error['is_transient'] ?? false) === true => self::FAILURE_RETRYABLE,
+            $status >= 500 => is_array($error) ? self::FAILURE_RETRYABLE : self::FAILURE_UNCERTAIN,
+            default => self::FAILURE_PERMANENT,
+        };
+
+        return ['kind' => $kind, 'detail' => $detail];
     }
 
     /**
@@ -356,6 +416,13 @@ class WhatsAppService
      */
     public static function downloadMedia(string $mediaId, ?string $mimeType = null, string $directory = 'whatsapp_media'): ?string
     {
+        // El id forma el nombre del archivo: nunca separadores ni "..".
+        if (!preg_match(self::MEDIA_ID_PATTERN, $mediaId)) {
+            Log::warning('WhatsApp media id inválido, descarga omitida');
+
+            return null;
+        }
+
         if (!self::ensureCredentials('downloadMedia')) {
             return null;
         }

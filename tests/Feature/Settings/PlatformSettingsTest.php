@@ -1022,3 +1022,28 @@ describe('proveedor de respaldo', function () {
             ->assertDontSee('xai-key');
     });
 });
+
+it('current() crea y reutiliza SIEMPRE la fila id=1 aunque el autoincremento haya avanzado (no crea filas vacías nuevas)', function () {
+    // Contador avanzado sin fila 1 (en MariaDB pasa al revertir transacciones).
+    DB::table('whatsapp_platform_settings')->delete();
+    DB::table('whatsapp_platform_settings')->insert(['id' => 9, 'created_at' => now(), 'updated_at' => now()]);
+    DB::table('whatsapp_platform_settings')->where('id', 9)->delete();
+    WhatsAppPlatformSetting::flushCache();
+
+    $settings = WhatsAppPlatformSetting::current();
+    $settings->update(['workshop_payment_instructions' => 'Nequi 300']);
+    WhatsAppPlatformSetting::flushCache();
+
+    expect($settings->id)->toBe(WhatsAppPlatformSetting::ROW_ID)
+        ->and(WhatsAppPlatformSetting::current()->workshop_payment_instructions)->toBe('Nequi 300')
+        ->and(DB::table('whatsapp_platform_settings')->pluck('id')->all())->toBe([1]);
+});
+
+it('current() no toca una fila id=1 existente', function () {
+    $existing = WhatsAppPlatformSetting::current();
+    $existing->update(['wa_display_phone' => '+57 300 000 0000']);
+    WhatsAppPlatformSetting::flushCache();
+
+    expect(WhatsAppPlatformSetting::current()->wa_display_phone)->toBe('+57 300 000 0000')
+        ->and(WhatsAppPlatformSetting::count())->toBe(1);
+});

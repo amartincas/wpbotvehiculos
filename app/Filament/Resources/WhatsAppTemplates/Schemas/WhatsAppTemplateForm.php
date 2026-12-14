@@ -29,7 +29,7 @@ class WhatsAppTemplateForm
                 ->options(WhatsAppTemplate::PURPOSE_LABELS)
                 ->placeholder('Ninguno (solo envío manual desde el chat)')
                 ->native(false)
-                ->helperText('Informe de orden = categoría Utility (operativa). Invitación = categoría Marketing (comercial, exige autorización comercial del contacto). Variables del informe para el mapa de parámetros: ' . implode(', ', \App\Services\Workshop\WorkOrderReportFormatter::FIELDS) . '.'),
+                ->helperText('Informe de orden = categoría Utility (operativa). Invitación = categoría Marketing (comercial, exige autorización comercial del contacto). Variables del informe para el mapa de parámetros: ' . implode(', ', \App\Services\Workshop\WorkOrderReportFormatter::FIELDS) . '. Registro aprobado: person_name, store_name, city. Taller activado (Utility): ' . implode(', ', \App\Services\Registration\WorkshopActivationNotifier::FIELDS) . '. Comprobante rechazado (Utility): ' . implode(', ', \App\Services\Registration\RegistrantNotificationService::RECEIPT_REJECTED_FIELDS) . '.'),
 
             TextInput::make('name')
                 ->label('Nombre Tecnico (Meta)')

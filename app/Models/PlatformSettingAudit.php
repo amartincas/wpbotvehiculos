@@ -18,6 +18,7 @@ class PlatformSettingAudit extends Model
 
     public const SECTION_WHATSAPP = 'whatsapp';
     public const SECTION_AI = 'ai';
+    public const SECTION_WORKSHOPS = 'workshops';
 
     /** Se guardaron valores desde el panel. */
     public const ACTION_UPDATED = 'updated';

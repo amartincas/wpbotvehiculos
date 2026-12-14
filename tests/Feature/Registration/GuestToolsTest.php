@@ -82,13 +82,14 @@ function gtToolResults(ScriptedAIProvider $provider): array
 }
 
 describe('disponibilidad', function () {
-    it('el invitado tiene únicamente propose_workshop_registration, sin argumentos de teléfono ni permisos', function () {
+    it('el invitado solo tiene proponer y reenviar su registro, sin argumentos de teléfono ni permisos', function () {
         $provider = gtScript(ScriptedAIProvider::text('Hola'));
 
         gtMessage(GT_PHONE, 'hola');
 
         $definition = $provider->calls[0]['tools'][0]['function'];
-        expect(gtToolNames($provider))->toBe([GuestTools::PROPOSE_REGISTRATION])
+        expect(gtToolNames($provider))->toBe([GuestTools::PROPOSE_REGISTRATION, GuestTools::SHOW_REGISTRATION])
+            ->and((array) $provider->calls[0]['tools'][1]['function']['parameters']['properties'])->toBe([])
             ->and(array_keys($definition['parameters']['properties']))->toBe(['workshop_name', 'city', 'person_name'])
             ->and($definition['parameters']['required'])->toBe(['workshop_name', 'city', 'person_name'])
             ->and($definition['parameters']['additionalProperties'])->toBeFalse();
@@ -140,12 +141,14 @@ describe('propuesta y vista previa', function () {
             ->and(Store::count())->toBe(0)
             ->and(ContactConsent::count())->toBe(0);
 
-        // La vista previa va antes que la respuesta de la IA y todo queda en el historial de invitado.
+        // La vista previa ES la respuesta: el texto de la IA no se envía (sin
+        // segundo mensaje redundante). Todo queda en el historial de invitado.
         $guest = WhatsAppMessage::where('customer_phone', GT_PHONE)->orderBy('id')->get();
         expect($guest->pluck('context_key')->unique()->all())->toBe(['guest'])
-            ->and($guest->pluck('role')->all())->toBe(['user', 'assistant', 'assistant'])
+            ->and($guest->pluck('role')->all())->toBe(['user', 'assistant'])
             ->and($guest[1]->content)->toBe($this->registrations->previewText($draft))
-            ->and($guest[2]->content)->toBe('Revisa la vista previa y confirma.');
+            ->and($guest[1]->content)->toContain(WorkshopRegistrationService::BUTTONS_HINT)
+            ->and(gtSent(GT_PHONE))->toHaveCount(1);
     });
 
     it('el teléfono es siempre el del remitente: los argumentos de teléfono, estado o aprobación se descartan', function () {
@@ -278,7 +281,7 @@ describe('errores', function () {
         gtMessage(GT_PHONE, 'quiero registrar otro taller');
 
         $result = gtToolResults($provider)[0];
-        expect($provider->calls[0]['messages'][0]['content'])->toContain('### SOLICITUD PENDIENTE DE REVISIÓN')
+        expect($provider->calls[0]['messages'][0]['content'])->toContain('### SOLICITUD DE REGISTRO EN TRÁMITE')
             ->and($provider->calls[0]['messages'][0]['content'])->toContain('«Taller El Pistón»')
             ->and($result['error']['code'])->toBe('pending_exists')
             ->and(Store::count())->toBe(1)
@@ -294,7 +297,7 @@ describe('errores', function () {
         $provider = gtPropose($this->args);
         gtMessage(GT_PHONE, 'quiero registrar mi taller otra vez');
 
-        expect($provider->calls[0]['messages'][0]['content'])->not->toContain('SOLICITUD PENDIENTE')
+        expect($provider->calls[0]['messages'][0]['content'])->not->toContain('SOLICITUD DE REGISTRO EN TRÁMITE')
             ->and(gtToolResults($provider)[0]['ok'])->toBeTrue()
             ->and(gtPreviews(GT_PHONE))->toHaveCount(1);
     });

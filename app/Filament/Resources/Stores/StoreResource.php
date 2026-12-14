@@ -7,7 +7,9 @@ use App\Filament\Resources\Stores\Pages\EditStore;
 use App\Filament\Resources\Stores\Pages\ListStores;
 use App\Filament\Resources\Stores\Pages\ViewStore;
 use App\Filament\Resources\Stores\RelationManagers\AuditEventsRelationManager;
+use App\Filament\Resources\Stores\RelationManagers\PaymentReceiptsRelationManager;
 use App\Filament\Resources\Stores\RelationManagers\PaymentsRelationManager;
+use App\Filament\Resources\Stores\RelationManagers\RegistrantNotificationsRelationManager;
 use App\Filament\Resources\Stores\RelationManagers\SubscriptionsRelationManager;
 use App\Filament\Resources\Stores\Schemas\StoreForm;
 use App\Filament\Resources\Stores\Schemas\StoreInfolist;
@@ -84,9 +86,12 @@ class StoreResource extends Resource
 
     public static function getRelations(): array
     {
+        // En el orden del flujo: comprobante → pago → suscripción.
         return [
-            SubscriptionsRelationManager::class,
+            PaymentReceiptsRelationManager::class,
             PaymentsRelationManager::class,
+            SubscriptionsRelationManager::class,
+            RegistrantNotificationsRelationManager::class,
             AuditEventsRelationManager::class,
         ];
     }

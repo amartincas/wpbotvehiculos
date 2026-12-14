@@ -12,6 +12,7 @@ class StoreForm
     {
         return $schema
             ->schema([
+                StoreActivationStatus::section(),
                 StoreOperationsSections::info(),
                 Select::make('personality_type')
                     ->options(['vendedor' => 'Vendedor', 'soporte' => 'Soporte', 'asesor' => 'Asesor'])

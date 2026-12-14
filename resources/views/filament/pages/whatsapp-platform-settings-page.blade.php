@@ -19,6 +19,16 @@
         </div>
     </form>
 
+    <form wire:submit="saveWorkshops" class="flex flex-col gap-4">
+        {{ $this->workshopsForm }}
+
+        <div>
+            <x-filament::button type="submit" icon="heroicon-m-check">
+                Guardar instrucciones de pago
+            </x-filament::button>
+        </div>
+    </form>
+
     <x-filament::section heading="Historial de cambios" description="Quién cambió qué campos y cuándo. Los valores nunca se registran." collapsible collapsed>
         @php($changes = $this->getRecentChanges())
 
@@ -28,7 +38,7 @@
             <ul class="divide-y divide-gray-200 text-sm dark:divide-white/10">
                 @foreach ($changes as $change)
                     <li class="py-2">
-                        <span class="font-medium">{{ $change->section === 'ai' ? 'IA' : 'WhatsApp' }}</span>
+                        <span class="font-medium">{{ ['ai' => 'IA', 'workshops' => 'Registro de talleres'][$change->section] ?? 'WhatsApp' }}</span>
                         · {{ $change->action === 'reset' ? 'vuelta al .env' : 'guardado' }}
                         · {{ implode(', ', $change->changed_fields ?? []) ?: '—' }}
                         · {{ $change->user?->name ?? 'usuario eliminado' }}

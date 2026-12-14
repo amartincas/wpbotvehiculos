@@ -17,6 +17,7 @@ class StoreAuditEvent extends Model
     public const SUBJECT_STORE = 'store';
     public const SUBJECT_SUBSCRIPTION = 'subscription';
     public const SUBJECT_PAYMENT = 'payment';
+    public const SUBJECT_RECEIPT = 'payment_receipt';
 
     public const SOURCE_PANEL = 'panel';
     public const SOURCE_WHATSAPP_COMMAND = 'whatsapp_command';
@@ -38,6 +39,12 @@ class StoreAuditEvent extends Model
     public const SUBSCRIPTION_EXPIRY_CHANGED = 'subscription_expiry_changed';
     public const SUBSCRIPTION_PERIOD_OVERRIDE = 'subscription_period_override';
     public const LEGACY_SUBSCRIPTION_LINKED = 'legacy_subscription_linked';
+    /** Aviso de activación al responsable (resultado del envío; uno por activación). */
+    public const STORE_ACTIVATION_NOTIFIED = 'store_activation_notified';
+    public const RECEIPT_RECEIVED = 'payment_receipt_received';
+    public const RECEIPT_REJECTED = 'payment_receipt_rejected';
+    /** Resultado final del aviso de comprobante rechazado al responsable. */
+    public const RECEIPT_REJECTION_NOTIFIED = 'payment_receipt_rejection_notified';
 
     protected $fillable = ['store_id', 'subject_type', 'subject_id', 'action', 'before', 'after', 'reason', 'user_id', 'source'];
 

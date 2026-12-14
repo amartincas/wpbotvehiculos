@@ -15,6 +15,7 @@ use BackedEnum;
 use Closure;
 use Filament\Actions\Action;
 use Filament\Forms\Components\Select;
+use Filament\Forms\Components\Textarea;
 use Filament\Forms\Components\TextInput;
 use Filament\Forms\Concerns\InteractsWithForms;
 use Filament\Forms\Contracts\HasForms;
@@ -68,6 +69,9 @@ class WhatsAppPlatformSettingsPage extends Page implements HasForms
     /** Estado del formulario de IA (sin secretos). */
     public ?array $ai = [];
 
+    /** Estado del formulario de registro de talleres (instrucciones de pago). */
+    public ?array $workshops = [];
+
     public static function canAccess(): bool
     {
         return (bool) Auth::user()?->is_super_admin;
@@ -77,6 +81,7 @@ class WhatsAppPlatformSettingsPage extends Page implements HasForms
     {
         $this->fillWhatsAppForm();
         $this->fillAiForm();
+        $this->fillWorkshopsForm();
     }
 
     protected function getHeaderActions(): array
@@ -451,6 +456,53 @@ class WhatsAppPlatformSettingsPage extends Page implements HasForms
             ? "Panel — {$label} / {$primary->model}."
             : ".env del servidor (AI_PRIMARY_*) — {$primary->provider} / {$primary->model}. El panel aún no tiene proveedor, modelo y API key completos: al guardar aquí, el panel pasa a mandar.")
             . $fallbackText . $ignoredText;
+    }
+
+    // ── Registro de talleres ───────────────────────────────────────────
+
+    public function workshopsForm(Schema $schema): Schema
+    {
+        return $schema
+            ->statePath('workshops')
+            ->components([
+                Section::make('Registro de talleres — instrucciones de pago')
+                    ->description('El bot envía este texto al responsable cuando confirma el registro de su taller y lo usa si pregunta cómo pagar: precio de la suscripción y medios de pago (cuentas). Se cita tal cual. Vacío: el bot no menciona precios ni pide el comprobante y dice que el equipo enviará las instrucciones. No incluya datos de tarjetas ni contraseñas.')
+                    ->schema([
+                        Textarea::make('workshop_payment_instructions')
+                            ->label('Instrucciones de pago')
+                            ->rows(6)
+                            ->maxLength(1500),
+                    ]),
+            ]);
+    }
+
+    public function saveWorkshops(): void
+    {
+        $this->authorizeSuperAdmin();
+
+        $value = trim((string) ($this->workshopsForm->getState()['workshop_payment_instructions'] ?? ''));
+        $value = $value === '' ? null : $value;
+        $settings = WhatsAppPlatformSetting::current();
+
+        if ((string) $settings->workshop_payment_instructions === (string) $value) {
+            Notification::make()->title('Sin cambios en las instrucciones de pago')->info()->send();
+
+            return;
+        }
+
+        $settings->update(['workshop_payment_instructions' => $value]);
+        $this->recordChange(PlatformSettingAudit::SECTION_WORKSHOPS, ['workshop_payment_instructions']);
+        $this->fillWorkshopsForm();
+
+        Notification::make()->title('Instrucciones de pago guardadas')
+            ->body('El bot las usa desde el siguiente mensaje que procese la cola.')->success()->send();
+    }
+
+    protected function fillWorkshopsForm(): void
+    {
+        $this->workshopsForm->fill([
+            'workshop_payment_instructions' => WhatsAppPlatformSetting::current()->workshop_payment_instructions,
+        ]);
     }
 
     // ── Auditoría y utilidades ─────────────────────────────────────────

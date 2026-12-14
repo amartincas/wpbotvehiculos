@@ -31,18 +31,24 @@ class WhatsAppTemplate extends Model
     public const PURPOSE_WORK_ORDER_REPORT = 'work_order_report';
     public const PURPOSE_COMMERCIAL_INVITATION = 'commercial_invitation';
     public const PURPOSE_REGISTRATION_APPROVED = 'registration_approved';
+    public const PURPOSE_WORKSHOP_ACTIVATED = 'workshop_activated';
+    public const PURPOSE_RECEIPT_REJECTED = 'payment_receipt_rejected';
 
     /** purpose => categoría Meta obligatoria (operativa = utility, comercial = marketing). */
     public const PURPOSES = [
         self::PURPOSE_WORK_ORDER_REPORT => 'utility',
         self::PURPOSE_COMMERCIAL_INVITATION => 'marketing',
         self::PURPOSE_REGISTRATION_APPROVED => 'utility',
+        self::PURPOSE_WORKSHOP_ACTIVATED => 'utility',
+        self::PURPOSE_RECEIPT_REJECTED => 'utility',
     ];
 
     public const PURPOSE_LABELS = [
         self::PURPOSE_WORK_ORDER_REPORT => 'Informe de orden de trabajo (operativa)',
         self::PURPOSE_COMMERCIAL_INVITATION => 'Invitación a registrarse / suscribirse (comercial)',
         self::PURPOSE_REGISTRATION_APPROVED => 'Registro de taller aprobado (operativa)',
+        self::PURPOSE_WORKSHOP_ACTIVATED => 'Taller activado (operativa)',
+        self::PURPOSE_RECEIPT_REJECTED => 'Comprobante de pago rechazado (operativa)',
     ];
 
     protected $table = 'whatsapp_templates';

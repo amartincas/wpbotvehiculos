@@ -177,6 +177,17 @@ class Store extends Model
         return $this->hasMany(SubscriptionPayment::class);
     }
 
+    /** Comprobantes de pago recibidos por WhatsApp (evidencia, no pagos). */
+    public function registrantNotifications(): HasMany
+    {
+        return $this->hasMany(RegistrantNotification::class);
+    }
+
+    public function paymentReceipts(): HasMany
+    {
+        return $this->hasMany(PaymentReceipt::class);
+    }
+
     public function auditEvents(): HasMany
     {
         return $this->hasMany(StoreAuditEvent::class);

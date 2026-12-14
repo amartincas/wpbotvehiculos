@@ -218,8 +218,8 @@ describe('propietario', function () {
 
         whatsappFrom(OWNER, '¿qué le han hecho a mi carro?');
 
-        // Solo la tool de proponer el registro de un taller (GuestTools); ninguna de historial.
-        expect(array_column(array_column($provider->calls[0]['tools'], 'function'), 'name'))->toBe([\App\Services\AI\Tools\GuestTools::PROPOSE_REGISTRATION])
+        // Solo las tools del registro de un taller (GuestTools); ninguna de historial.
+        expect(array_column(array_column($provider->calls[0]['tools'], 'function'), 'name'))->toBe([\App\Services\AI\Tools\GuestTools::PROPOSE_REGISTRATION, \App\Services\AI\Tools\GuestTools::SHOW_REGISTRATION])
             ->and($provider->calls[0]['messages'][0]['content'])->toContain('no está registrado');
 
         expect(fn () => app(\App\Services\Workshop\OwnerHistoryService::class)->ownerFor(OWNER))

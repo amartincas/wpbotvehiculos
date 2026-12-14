@@ -25,7 +25,8 @@ use Illuminate\Support\Facades\Log;
  * - La propuesta queda como borrador en la sesión del remitente
  *   (whatsapp_sessions.registration_draft) con nonce aleatorio, versión,
  *   estado y vencimiento de 30 minutos. Una propuesta nueva reemplaza a la
- *   anterior no confirmada (nonce nuevo: sus botones dejan de valer).
+ *   anterior no confirmada (nonce nuevo: sus botones dejan de valer); si
+ *   los datos son idénticos a la vigente, se conserva la vigente.
  * - Confirmar crea el taller en estado `pending`, sin revisar: nunca lo
  *   aprueba ni lo activa (eso es StoreAdminService, por el superadmin).
  * - Confirmar es idempotente: la referencia `wsr:{nonce}` es única, y una
@@ -58,6 +59,9 @@ class WorkshopRegistrationService
     public const DATA_NOTICE = 'Al confirmar autorizas el tratamiento de tus datos (nombre y número de WhatsApp) para gestionar el registro de tu taller. '
         . 'El taller quedará pendiente de revisión por el equipo de la plataforma; no se activa automáticamente.';
 
+    /** Cierre de la vista previa: la decisión se toma SOLO con los botones. */
+    public const BUTTONS_HINT = 'Elige una opción con los botones de este mensaje: Confirmar, Corregir o Cancelar.';
+
     public function __construct(
         private readonly IdentityService $identity,
         private readonly ConsentService $consents,
@@ -80,6 +84,15 @@ class WorkshopRegistrationService
 
         return DB::transaction(function () use ($phone, $data) {
             $session = $this->lockedSession($phone);
+            $current = $session->registration_draft;
+
+            // Misma propuesta ya vigente (p. ej. el usuario repite los datos):
+            // se conserva tal cual, con su nonce y versión, para que los
+            // botones ya enviados sigan valiendo.
+            if (is_array($current) && ! $this->isExpired($current)
+                && ($current['status'] ?? null) === self::STATUS_PROPOSED && ($current['data'] ?? null) === $data) {
+                return $current;
+            }
 
             $draft = [
                 'nonce' => bin2hex(random_bytes(16)),
@@ -237,7 +250,7 @@ class WorkshopRegistrationService
             '',
             self::DATA_NOTICE,
             '',
-            '¿Confirmas el registro?',
+            self::BUTTONS_HINT,
         ]);
     }
 

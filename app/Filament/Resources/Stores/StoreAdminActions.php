@@ -75,7 +75,9 @@ class StoreAdminActions
             ->visible(fn (Store $record): bool => self::isSuperAdmin() && $record->isApproved()
                 && in_array($record->status, [Store::STATUS_PENDING, Store::STATUS_INACTIVE], true))
             ->modalHeading('Conceder demo')
-            ->modalDescription('En demo el taller OPERA SIN PAGO. Es una decisión explícita y queda auditada.')
+            ->modalDescription(fn (): string => \App\Models\StoreSubscription::enforcesPaymentRule()
+                ? 'En demo el taller OPERA SIN PAGO. Es una decisión explícita, separada de la suscripción pagada, y queda auditada.'
+                : 'Atención: con la regla actual (SUBSCRIPTIONS_ENFORCE_PAYMENT_RULE desactivada) un taller en demo SOLO opera si además tiene una suscripción vigente. Es una decisión explícita y queda auditada.')
             ->schema([self::reasonField()])
             ->action(fn (Store $record, array $data, Action $action) => self::run($action, 'Demo concedido',
                 fn (User $user) => app(StoreAdminService::class)->grantDemo($record, $user, $data['reason'])));
