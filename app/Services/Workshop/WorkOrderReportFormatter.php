@@ -9,13 +9,26 @@ use App\Models\WorkOrder;
  * Contenido del informe de una orden: texto completo (dentro de la ventana
  * de 24 h) o variables para la plantilla aprobada de la plataforma.
  *
+ * Plantilla de la plataforma (purpose work_order_report): TEMPLATE_BODY con
+ * TEMPLATE_MAP. Usa solo datos que toda orden tiene (taller, placa, fecha y
+ * al menos un trabajo); marca, modelo, año, kilometraje, costos,
+ * observaciones y próximo mantenimiento son opcionales y no se exigen.
+ *
  * Variables disponibles para parameters_map de la plantilla:
- * store_name, plate, vehicle, service_date, mileage, services, total,
- * notes, next_service, customer_name.
+ * store_name, plate, vehicle, service_date, mileage, services (solo las
+ * descripciones de los trabajos), services_detail (trabajos con su costo),
+ * total, notes, next_service, customer_name. Los opcionales vacíos se
+ * envían como «-».
  */
 class WorkOrderReportFormatter
 {
-    public const FIELDS = ['store_name', 'plate', 'vehicle', 'service_date', 'mileage', 'services', 'total', 'notes', 'next_service', 'customer_name'];
+    public const FIELDS = ['store_name', 'plate', 'vehicle', 'service_date', 'mileage', 'services', 'services_detail', 'total', 'notes', 'next_service', 'customer_name'];
+
+    /** Cuerpo aprobado en Meta (referencia para body_preview; Meta no recibe este texto). */
+    public const TEMPLATE_BODY = "Hola, te compartimos el informe de la orden de trabajo realizada al vehiculo con placas {{1}} en nuestro taller {{2}}.\n\nFecha: {{3}}\nTrabajos realizados: {{4}}\n\nGracias por confiar en nosotros.";
+
+    /** parameters_map de esa plantilla: {{N}} => campo. */
+    public const TEMPLATE_MAP = ['1' => 'plate', '2' => 'store_name', '3' => 'service_date', '4' => 'services'];
 
     public function text(WorkOrder $order): string
     {
@@ -84,7 +97,8 @@ class WorkOrderReportFormatter
             'vehicle' => $order->vehicle->description(),
             'service_date' => $order->service_date->format('Y-m-d'),
             'mileage' => $order->mileage !== null ? number_format($order->mileage, 0, ',', '.') . ' km' : '',
-            'services' => $order->items->map(fn ($item) => $item->description . ($item->cost !== null ? ' (' . $this->money((float) $item->cost) . ')' : ''))->implode('; '),
+            'services' => $order->items->map(fn ($item) => $item->description)->implode('; '),
+            'services_detail' => $order->items->map(fn ($item) => $item->description . ($item->cost !== null ? ' (' . $this->money((float) $item->cost) . ')' : ''))->implode('; '),
             'total' => $total !== null ? $this->money($total) : '',
             'notes' => (string) $order->notes,
             'next_service' => implode(' o ', $next),

@@ -138,16 +138,27 @@ function postMetaWebhook(array $payload, ?string $signature = null): \Illuminate
     );
 }
 
+/**
+ * Fecha de hoy en la hora local del taller, la misma que usa
+ * WorkOrderService para el valor por defecto y el límite de service_date.
+ * Con now() en UTC, entre las 19:00 y la medianoche de Bogotá la fecha sería
+ * la de mañana y la orden se rechazaría como fecha futura.
+ */
+function storeToday(?\App\Models\Store $store = null): \Carbon\CarbonInterface
+{
+    return now()->setTimezone($store?->localTimezone() ?? \App\Models\Store::DEFAULT_TIMEZONE);
+}
+
 /** Plantilla de informe de orden aprobada (plataforma). */
 function approvedReportTemplate(): \App\Models\WhatsAppTemplate
 {
     return \App\Models\WhatsAppTemplate::create([
         'name' => 'informe_orden',
-        'body_preview' => 'Informe de {{1}}: vehículo {{2}}, {{3}}. Trabajos: {{4}}',
+        'body_preview' => \App\Services\Workshop\WorkOrderReportFormatter::TEMPLATE_BODY,
         'language' => 'es_CO',
         'type' => 'utility',
         'purpose' => \App\Models\WhatsAppTemplate::PURPOSE_WORK_ORDER_REPORT,
         'meta_status' => \App\Models\WhatsAppTemplate::META_APPROVED,
-        'parameters_map' => ['1' => 'store_name', '2' => 'plate', '3' => 'service_date', '4' => 'services'],
+        'parameters_map' => \App\Services\Workshop\WorkOrderReportFormatter::TEMPLATE_MAP,
     ]);
 }

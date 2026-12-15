@@ -69,7 +69,7 @@ it('el cliente no registrado recibe el informe por la plantilla aprobada de la p
         && $r['type'] === 'template'
         && $r['template']['name'] === 'informe_orden'
         && array_column($r['template']['components'][0]['parameters'], 'text') === [
-            'Taller A', 'ABC123', $order->service_date->format('Y-m-d'), 'Cambio de aceite ($85.000)',
+            'ABC123', 'Taller A', $order->service_date->format('Y-m-d'), 'Cambio de aceite',
         ]);
 
     $delivery = WorkOrderReportDelivery::sole();
@@ -84,6 +84,33 @@ it('el cliente no registrado recibe el informe por la plantilla aprobada de la p
         ->and($order->fresh()->report_status)->toBe(WorkOrder::REPORT_SENT)
         // Queda en el historial del destinatario (contacto sin registro), ligado al intento.
         ->and(WhatsAppMessage::find($delivery->whatsapp_message_id)->context_key)->toBe('guest');
+});
+
+it('la plantilla usa solo placa, taller, fecha y trabajos: una orden sin datos opcionales se envía completa', function () {
+    approvedReportTemplate();
+
+    // Sin marca, modelo, año, kilometraje, costos, observaciones ni próximo mantenimiento.
+    $order = newOrder([
+        'customer_phone' => CUSTOMER,
+        'mileage' => null,
+        'services' => [['description' => 'Cambio de aceite', 'cost' => null], ['description' => 'Rotación de llantas', 'cost' => null]],
+    ], declared: true);
+
+    $params = array_column(Http::recorded(fn (HttpRequest $r) => ($r['type'] ?? null) === 'template')->sole()[0]['template']['components'][0]['parameters'], 'text');
+
+    expect($params)->toBe(['ABC123', 'Taller A', $order->service_date->format('Y-m-d'), 'Cambio de aceite; Rotación de llantas'])
+        ->and($params)->not->toContain('-')
+        ->and(WorkOrderReportDelivery::sole()->status)->toBe('sent');
+});
+
+it('los datos opcionales se conservan para otros usos: costos en services_detail y en el texto completo', function () {
+    $order = newOrder(['services' => [['description' => 'Cambio de aceite', 'cost' => 85000], ['description' => 'Revisión', 'cost' => null]]]);
+    $fields = app(\App\Services\Workshop\WorkOrderReportFormatter::class)->fields($order);
+
+    expect($fields['services'])->toBe('Cambio de aceite; Revisión')
+        ->and($fields['services_detail'])->toBe('Cambio de aceite ($85.000); Revisión')
+        ->and($fields['mileage'])->toBe('85.000 km')
+        ->and(app(\App\Services\Workshop\WorkOrderReportFormatter::class)->text($order))->toContain('Cambio de aceite: $85.000');
 });
 
 it('con la ventana de 24 h abierta envía el informe completo como texto, sin plantilla', function () {

@@ -65,7 +65,7 @@ function createOrderInPanel(array $data): \Livewire\Features\SupportTesting\Test
 it('el panel interno crea una propuesta, muestra la vista previa y aprobar solo registra la orden (sin declaración ni envío)', function () {
     createOrderInPanel([
         'plate' => 'abc 123',
-        'service_date' => now()->toDateString(),
+        'service_date' => storeToday($this->storeA)->toDateString(),
         'mileage' => 90000,
         'services' => [['description' => 'Cambio de aceite', 'cost' => 85000]],
         'customer_phone' => '573001112233',
@@ -100,7 +100,7 @@ it('un usuario de taller no puede proponer ni registrar en otro taller manipulan
     createOrderInPanel([
         'store_id' => $this->storeB->id,
         'plate' => 'CCC333',
-        'service_date' => now()->toDateString(),
+        'service_date' => storeToday($this->storeA)->toDateString(),
         'services' => [['description' => 'x']],
     ]);
 
@@ -170,7 +170,7 @@ it('las órdenes no se pueden borrar desde el panel', function () {
 });
 
 it('panel: si la propuesta cambió después de la vista previa abierta, la aprobación se rechaza hasta revisar la nueva versión', function () {
-    createOrderInPanel(['plate' => 'EEE555', 'service_date' => now()->toDateString(), 'services' => [['description' => 'Aceite']]]);
+    createOrderInPanel(['plate' => 'EEE555', 'service_date' => storeToday($this->storeA)->toDateString(), 'services' => [['description' => 'Aceite']]]);
     $draft = WorkOrderDraft::sole();
 
     $review = Livewire::test(ReviewWorkOrderDraft::class, ['draft' => $draft->id]);
@@ -191,7 +191,7 @@ it('panel: si la propuesta cambió después de la vista previa abierta, la aprob
 });
 
 it('panel: cancelar la propuesta no crea orden', function () {
-    createOrderInPanel(['plate' => 'FFF666', 'service_date' => now()->toDateString(), 'services' => [['description' => 'x']]]);
+    createOrderInPanel(['plate' => 'FFF666', 'service_date' => storeToday($this->storeA)->toDateString(), 'services' => [['description' => 'x']]]);
 
     Livewire::test(ReviewWorkOrderDraft::class, ['draft' => WorkOrderDraft::sole()->id])->callAction('reject');
 

@@ -514,7 +514,7 @@ describe('correcciones y cambio de teléfono', function () {
 
         $order = $this->orders->correct($this->order, WorkOrderActor::panel($this->storeA, $panelUser), [
             'plate' => 'ABC124',
-            'service_date' => now()->subDay()->toDateString(),
+            'service_date' => storeToday($this->storeA)->subDay()->toDateString(),
             'services' => [['description' => 'Aceite', 'cost' => 85000], ['description' => 'Filtro']],
             'mileage' => 86000,
         ]);

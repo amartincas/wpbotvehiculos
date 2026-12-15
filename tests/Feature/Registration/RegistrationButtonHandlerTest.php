@@ -323,7 +323,7 @@ describe('enrutamiento', function () {
         $manager = StoreManager::create(['store_id' => $store->id, 'phone' => RB_OTHER, 'name' => 'Mecánico']);
         $drafts = app(WorkOrderDraftService::class);
         $proposal = $drafts->propose(WorkOrderActor::whatsapp($manager->load('store'), 'wamid.p'), [
-            'plate' => 'ABC123', 'service_date' => now()->toDateString(), 'services' => [['description' => 'Cambio de aceite', 'cost' => 50000]],
+            'plate' => 'ABC123', 'service_date' => storeToday($store)->toDateString(), 'services' => [['description' => 'Cambio de aceite', 'cost' => 50000]],
         ]);
 
         rbPress(RB_OTHER, "wod:ok:{$proposal->draft->id}:{$proposal->draft->version}");
