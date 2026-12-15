@@ -129,11 +129,17 @@ class WorkshopTools implements AgentTools
                 'properties' => ['order_id' => ['type' => 'integer']],
                 'required' => ['order_id'],
             ]),
-            ToolResult::fn(self::FIND_WORK_ORDERS, 'Consulta órdenes registradas por ESTE taller (más recientes primero), opcionalmente por placa.', [
+            ToolResult::fn(self::FIND_WORK_ORDERS, 'Consulta órdenes registradas por ESTE taller (más recientes primero por fecha de servicio). Los filtros son opcionales y se aplican todos juntos. Devuelve una página de órdenes y, calculado sobre TODAS las coincidencias: count, total_sum (suma de los costos conocidos), total_is_partial, orders_without_cost, orders_with_partial_cost, has_more y next_offset; con placa, también last_mileage. Para contar o sumar usa count y total_sum, nunca sumes tú. total_sum null significa que no hay costos registrados, NO que el total sea $0. Si total_is_partial es true, el total NO es la facturación completa: dilo. Si has_more es true hay más órdenes: pide la siguiente página con offset=next_offset. last_mileage es el último kilometraje de todo el historial del vehículo en este taller, sin importar los demás filtros. «Atendidas» = date_basis service_date; «registradas» = created_at.', [
                 'type' => 'object',
                 'properties' => [
-                    'plate' => ['type' => 'string'],
-                    'limit' => ['type' => 'integer', 'minimum' => 1, 'maximum' => 20],
+                    'plate' => ['type' => 'string', 'description' => 'Placa del vehículo.'],
+                    'order_id' => ['type' => 'integer', 'description' => 'Número de orden.'],
+                    'customer' => ['type' => 'string', 'description' => 'Nombre del cliente (coincidencia parcial, mínimo 3 letras) o teléfono: con 10 o más dígitos se acepta con o sin código de país; con 7 a 9 dígitos solo coincide el número exacto.'],
+                    'date_from' => ['type' => 'string', 'description' => 'Inicio del periodo YYYY-MM-DD, inclusivo, fecha local del taller.'],
+                    'date_to' => ['type' => 'string', 'description' => 'Fin del periodo YYYY-MM-DD, inclusivo. Por defecto hoy. Requiere date_from; máximo ' . WorkshopQueryService::MAX_RANGE_DAYS . ' días.'],
+                    'date_basis' => ['type' => 'string', 'enum' => [WorkshopQueryService::BASIS_SERVICE, WorkshopQueryService::BASIS_CREATED], 'description' => 'service_date = fecha en que se atendió (por defecto); created_at = fecha en que se registró en el sistema.'],
+                    'limit' => ['type' => 'integer', 'minimum' => 1, 'maximum' => WorkshopQueryService::MAX_LIMIT, 'description' => 'Órdenes por página (por defecto ' . WorkshopQueryService::DEFAULT_LIMIT . ').'],
+                    'offset' => ['type' => 'integer', 'minimum' => 0, 'description' => 'Órdenes a saltar (paginación): usa next_offset.'],
                 ],
             ]),
         ];
@@ -428,14 +434,14 @@ TXT;
 
     private function find(array $args): array
     {
-        $limit = min(20, max(1, (int) ($args['limit'] ?? 5)));
-        $query = $this->queries->orders($this->actor->store);
+        $result = $this->queries->search($this->actor->store, $args);
+        $result['orders'] = $result['orders']->map(fn (WorkOrder $o) => $this->summary($o))->all();
 
-        if (filled($args['plate'] ?? null)) {
-            $query->whereHas('vehicle', fn ($q) => $q->where('plate', Vehicle::normalizePlate($args['plate'])));
+        if ($result['last_mileage'] === null && !isset($result['filters']['plate'])) {
+            unset($result['last_mileage']);
         }
 
-        return ToolResult::ok(['orders' => $query->limit($limit)->get()->map(fn (WorkOrder $o) => $this->summary($o))->all()]);
+        return ToolResult::ok($result);
     }
 
     private function summary(WorkOrder $order): array
@@ -446,6 +452,7 @@ TXT;
             'order_id' => $order->id,
             'plate' => $order->vehicle->plate,
             'service_date' => $order->service_date->format('Y-m-d'),
+            'created_at' => $order->created_at?->setTimezone($this->actor->store->localTimezone())->format('Y-m-d H:i'),
             'mileage' => $order->mileage,
             'services' => $order->items->map(fn ($i) => ['description' => $i->description, 'cost' => $i->cost !== null ? (float) $i->cost : null])->all(),
             'total' => $order->total(),
