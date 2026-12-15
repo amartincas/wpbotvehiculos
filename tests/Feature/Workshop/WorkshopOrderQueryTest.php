@@ -250,3 +250,15 @@ it('la definición de find_work_orders expone los filtros, la paginación y el c
         expect($json)->toContain($needle);
     }
 });
+
+it('las instrucciones exigen consultar en cada pregunta, confirmar la placa sin resultados y no repetir mensajes del sistema', function () {
+    $tools = new WorkshopTools($this->mechanicA, null, app(WorkOrderService::class), app(WorkOrderReportService::class), app(WorkshopQueryService::class), app(WorkOrderDraftService::class), app(WorkshopButtonHandler::class));
+    $prompt = $tools->instructions();
+
+    expect($prompt)
+        ->toContain('llama find_work_orders en ESTE turno, aunque en la conversación ya haya una respuesta anterior')
+        ->toContain('Nunca afirmes que no hay órdenes sin haber consultado')
+        ->toContain('di qué placa (o filtro) buscaste y pide al mecánico que la confirme')
+        ->toContain('No repitas como tuyos los mensajes que el sistema envía al pulsar botones')
+        ->toContain('Una orden ya registrada no se corrige por este medio');
+});

@@ -160,6 +160,9 @@ class WorkshopTools implements AgentTools
 - La autorización del cliente para recibir el informe NO la decides tú: solo existe si el mecánico pulsa el botón correspondiente, después de registrar la orden.
 - Para órdenes ya registradas: set_work_order_customer (teléfono/nombre), request_report_authorization y send_work_order_report.
 - Informa los resultados tal como los devuelve la tool. Solo puedes consultar órdenes de este taller.
+- Ante CUALQUIER pregunta sobre órdenes, trabajos, historial, kilometraje o totales, llama find_work_orders en ESTE turno, aunque en la conversación ya haya una respuesta anterior: los datos cambian y la placa puede ser otra. Nunca afirmes que no hay órdenes sin haber consultado.
+- Si la consulta no encuentra órdenes, di qué placa (o filtro) buscaste y pide al mecánico que la confirme: una placa dictada por audio puede transcribirse mal.
+- No repitas como tuyos los mensajes que el sistema envía al pulsar botones (p. ej. «Esa propuesta ya fue aprobada, cancelada o venció»). Una orden ya registrada no se corrige por este medio (solo su teléfono o nombre de cliente con set_work_order_customer): si piden corregir otro dato, explícalo.
 TXT;
 
         $pending = $this->drafts->activeListFor($this->actor);
