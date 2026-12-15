@@ -14,11 +14,16 @@ use Illuminate\Support\Facades\DB;
  * mecánico aprueba explícitamente la versión que vio.
  *
  * - Un mensaje nuevo SIEMPRE es una orden nueva: nunca se fusiona con un
- *   borrador existente. Por WhatsApp hay un borrador activo por mecánico;
- *   mientras exista, no se inicia otro (pending_draft).
+ *   borrador existente. Un mecánico puede tener varias propuestas
+ *   pendientes a la vez (también de la misma placa), cada una con su id,
+ *   versión, vencimiento y estado; ninguna cancela ni pisa a otra.
  * - Un borrador solo cambia por una acción ligada a su id y versión
  *   vigente: completar los datos obligatorios que el sistema pidió
  *   (collecting) o corregir tras pulsar «Corregir» (correcting).
+ * - Por WhatsApp, un solo borrador acepta cambios por mensaje en cada
+ *   momento (focusFor): el que está en corrección o, si no hay, el más
+ *   reciente si le faltan datos. Así un mensaje posterior no termina en
+ *   otra propuesta. Los botones actúan siempre sobre su propio borrador.
  * - Cada cambio sube la versión: aprobar o corregir una versión anterior
  *   se rechaza.
  * - Aprobar solo registra la orden. La declaración de autorización del
@@ -34,6 +39,9 @@ class WorkOrderDraftService
     public const ACTION_CORRECT = 'edit';
     public const ACTION_REJECT = 'no';
 
+    /** Propuestas pendientes que se listan (estado para la IA, ver propuestas). */
+    public const MAX_LISTED = 10;
+
     private const FIELD_LABELS = [
         'plate' => 'placa', 'service_date' => 'fecha', 'services' => 'trabajos', 'mileage' => 'kilometraje',
         'customer_phone' => 'teléfono del cliente', 'customer_name' => 'nombre del cliente', 'brand' => 'marca',
@@ -45,24 +53,50 @@ class WorkOrderDraftService
         private readonly WorkOrderService $orders,
     ) {}
 
-    /** Borrador activo del actor (uno por mecánico en WhatsApp); vence los viejos. */
+    /** Borrador activo más reciente del actor; vence los viejos. */
     public function activeFor(WorkOrderActor $actor): ?WorkOrderDraft
     {
-        $this->expireStale($actor);
-
-        return WorkOrderDraft::withoutGlobalScope('store')
-            ->where('store_id', $actor->store->id)
-            ->where('channel', $actor->channel)
-            ->where('store_manager_id', $actor->manager?->id)
-            ->where('user_id', $actor->user?->id)
-            ->active()
-            ->latest('id')
-            ->first();
+        return $this->activeQuery($actor)->latest('id')->first();
     }
 
     /**
-     * Nueva propuesta. Por WhatsApp, si el mecánico ya tiene un borrador
-     * activo se rechaza (salvo el reproceso idéntico del mismo mensaje).
+     * Propuestas activas del actor, las más recientes primero.
+     *
+     * @return \Illuminate\Database\Eloquent\Collection<int, WorkOrderDraft>
+     */
+    public function activeListFor(WorkOrderActor $actor, int $limit = self::MAX_LISTED): \Illuminate\Database\Eloquent\Collection
+    {
+        return $this->activeQuery($actor)->latest('id')->limit($limit)->get();
+    }
+
+    /** Propuesta activa de ESTE actor con ese id (null si no es suya, venció o se decidió). */
+    public function activeById(WorkOrderActor $actor, int $id): ?WorkOrderDraft
+    {
+        return $this->activeQuery($actor)->whereKey($id)->first();
+    }
+
+    /**
+     * La única propuesta que acepta cambios por MENSAJE (WhatsApp): la que
+     * está en corrección o, si no hay ninguna, la más reciente si le faltan
+     * datos. Cualquier otra solo cambia con sus botones.
+     */
+    public function focusFor(WorkOrderActor $actor): ?WorkOrderDraft
+    {
+        $correcting = $this->activeQuery($actor)->where('status', WorkOrderDraft::CORRECTING)->latest('id')->first();
+
+        if ($correcting) {
+            return $correcting;
+        }
+
+        $latest = $this->activeFor($actor);
+
+        return $latest?->status === WorkOrderDraft::COLLECTING ? $latest : null;
+    }
+
+    /**
+     * Nueva propuesta, independiente de las que el mecánico ya tenga
+     * pendientes (no las cancela ni las modifica). El reproceso del mismo
+     * mensaje con la misma propuesta devuelve la ya creada (idempotente).
      *
      * @throws WorkOrderException
      */
@@ -71,13 +105,16 @@ class WorkOrderDraftService
         $evaluation = $this->evaluate($actor, $input);
 
         return DB::transaction(function () use ($actor, $evaluation) {
-            if ($actor->isWhatsapp() && ($active = $this->activeFor($actor))) {
-                // Reproceso del mismo mensaje con la misma propuesta: idempotente.
-                if ($actor->reference !== null && $active->last_source_reference === $actor->reference && $active->data_hash === $evaluation['hash']) {
-                    return new DraftProposal($active, false, $evaluation['missing'], $evaluation['errors']);
-                }
+            if ($actor->isWhatsapp() && $actor->reference !== null) {
+                $same = $this->activeQuery($actor)
+                    ->where('last_source_reference', $actor->reference)
+                    ->where('data_hash', $evaluation['hash'])
+                    ->latest('id')
+                    ->first();
 
-                throw new WorkOrderException('pending_draft', 'Hay una propuesta pendiente (' . $this->describe($active) . '). Debe aprobarse o cancelarse antes de registrar otra orden; un mensaje nuevo no se mezcla con ella.');
+                if ($same) {
+                    return new DraftProposal($same, false, $evaluation['missing'], $evaluation['errors']);
+                }
             }
 
             $draft = new WorkOrderDraft([
@@ -106,6 +143,13 @@ class WorkOrderDraftService
 
             if ($draft->status === WorkOrderDraft::PROPOSED) {
                 $draft->forceFill(['status' => WorkOrderDraft::CORRECTING])->save();
+
+                // Una sola propuesta en corrección por mecánico: las demás
+                // vuelven a «propuesta» con su misma versión y sus botones.
+                $this->activeQuery($actor)
+                    ->where('status', WorkOrderDraft::CORRECTING)
+                    ->whereKeyNot($draft->id)
+                    ->update(['status' => WorkOrderDraft::PROPOSED, 'updated_at' => now()]);
             } elseif ($draft->status !== WorkOrderDraft::CORRECTING) {
                 throw new WorkOrderException('incomplete', 'A esa propuesta le faltan datos: envía lo que se pidió.');
             }
@@ -137,6 +181,12 @@ class WorkOrderDraftService
 
             if (!in_array($draft->status, $allowed, true)) {
                 throw new WorkOrderException('correction_not_requested', 'Para cambiar la propuesta pulsa «Corregir» en su vista previa vigente.');
+            }
+
+            // Por mensaje solo cambia la propuesta en foco: un mensaje no
+            // termina en otra de las pendientes.
+            if ($actor->isWhatsapp() && $this->focusFor($actor)?->id !== $draft->id) {
+                throw new WorkOrderException('not_in_focus', 'Esa propuesta no está esperando datos por mensaje. Para corregirla pulsa «Corregir» en su vista previa; si es otra orden, se registra como una propuesta nueva.');
             }
 
             $changes = array_intersect_key($changes, array_flip(WorkOrderService::FIELDS));
@@ -377,7 +427,7 @@ Envíame solo ese dato o pulsa «Cancelar» si es otra orden.";
         }
 
         if ($blocked !== []) {
-            throw new WorkOrderException('not_requested', 'Solo se pueden completar los datos pedidos (' . $this->fieldLabels($requested) . '). No se cambió nada: el mensaje incluía ' . $this->fieldLabels(array_values(array_unique($blocked))) . '. Si es otra orden, cancela la propuesta pendiente primero.');
+            throw new WorkOrderException('not_requested', 'Solo se pueden completar los datos pedidos (' . $this->fieldLabels($requested) . '). No se cambió nada: el mensaje incluía ' . $this->fieldLabels(array_values(array_unique($blocked))) . '. Si es otra orden, se registra como una propuesta nueva.');
         }
     }
 
@@ -457,6 +507,19 @@ Envíame solo ese dato o pulsa «Cancelar» si es otra orden.";
         if (!$own) {
             throw new WorkOrderException('not_found', 'Propuesta no encontrada.');
         }
+    }
+
+    /** Propuestas activas de ESTE actor (taller, canal, mecánico/usuario). */
+    private function activeQuery(WorkOrderActor $actor): \Illuminate\Database\Eloquent\Builder
+    {
+        $this->expireStale($actor);
+
+        return WorkOrderDraft::withoutGlobalScope('store')
+            ->where('store_id', $actor->store->id)
+            ->where('channel', $actor->channel)
+            ->where('store_manager_id', $actor->manager?->id)
+            ->where('user_id', $actor->user?->id)
+            ->active();
     }
 
     private function expireStale(WorkOrderActor $actor): void

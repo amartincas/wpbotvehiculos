@@ -21,8 +21,10 @@ use App\Services\Workshop\WorkshopQueryService;
  * La IA NO registra órdenes ni declara autorizaciones: solo propone datos.
  * El backend arma la vista previa y la orden se crea únicamente cuando el
  * mecánico pulsa el botón de aprobación (WorkshopButtonHandler). Un mensaje
- * nuevo nunca modifica un borrador existente: solo update_work_order_draft,
- * y solo cuando el backend lo habilitó (datos pedidos o «Corregir»).
+ * nuevo nunca modifica un borrador existente: crea una propuesta nueva,
+ * aunque haya otras pendientes (también de la misma placa). Solo
+ * update_work_order_draft cambia un borrador, y solo el que está en foco
+ * (datos pedidos o «Corregir»; ver WorkOrderDraftService::focusFor).
  */
 class WorkshopTools implements AgentTools
 {
@@ -91,7 +93,7 @@ class WorkshopTools implements AgentTools
                 ],
                 'required' => ['vehicle_count'],
             ]),
-            ToolResult::fn(self::UPDATE_DRAFT, 'Cambia la propuesta pendiente indicada (draft_id y version vigentes, ver PROPUESTA PENDIENTE). Solo funciona si el sistema pidió datos faltantes o si el mecánico pulsó «Corregir». Envía solo los campos que cambian; services reemplaza la lista completa de trabajos.', [
+            ToolResult::fn(self::UPDATE_DRAFT, 'Cambia la propuesta EN FOCO (draft_id y version vigentes, ver PROPUESTAS PENDIENTES). Solo funciona si el sistema le pidió datos faltantes o si el mecánico pulsó «Corregir» en ella. Envía solo los campos que cambian; services reemplaza la lista completa de trabajos.', [
                 'type' => 'object',
                 'properties' => [
                     'draft_id' => ['type' => 'integer'],
@@ -100,11 +102,14 @@ class WorkshopTools implements AgentTools
                 ],
                 'required' => ['draft_id', 'version'],
             ]),
-            ToolResult::fn(self::SHOW_DRAFT, 'Reenvía al mecánico su propuesta pendiente (solo lectura): la vista previa vigente con sus botones o, si faltan datos, qué falta y un botón para cancelarla. Úsala si pide ver su propuesta o dice que no recibió los botones.', [
+            ToolResult::fn(self::SHOW_DRAFT, 'Reenvía al mecánico una propuesta pendiente (solo lectura): la vista previa vigente con sus botones o, si faltan datos, qué falta y un botón para cancelarla. Úsala si pide ver su propuesta o dice que no recibió los botones. Si tiene varias y no dice cuál, llámala sin draft_id y el sistema devuelve la lista para preguntarle.', [
                 'type' => 'object',
-                'properties' => ['draft_id' => ['type' => 'integer', 'description' => 'Opcional: id de la propuesta pendiente.']],
+                'properties' => ['draft_id' => ['type' => 'integer', 'description' => 'Id de la propuesta pendiente. Obligatorio si hay varias.']],
             ]),
-            ToolResult::fn(self::DISCARD_DRAFT, 'Descarta la propuesta pendiente (no registrada) si el mecánico lo pide.', ['type' => 'object', 'properties' => new \stdClass]),
+            ToolResult::fn(self::DISCARD_DRAFT, 'Descarta una propuesta pendiente (no registrada) si el mecánico lo pide. Si tiene varias, indica cuál con draft_id; nunca descartes una que no pidió.', [
+                'type' => 'object',
+                'properties' => ['draft_id' => ['type' => 'integer', 'description' => 'Id de la propuesta a descartar. Obligatorio si hay varias.']],
+            ]),
             ToolResult::fn(self::SET_CUSTOMER, 'Agrega o corrige el teléfono/nombre del cliente de una orden YA registrada (no crea otra orden ni envía el informe). Si queda teléfono sin autorización, el sistema le envía al mecánico botones para declararla.', [
                 'type' => 'object',
                 'properties' => [
@@ -140,29 +145,37 @@ class WorkshopTools implements AgentTools
 ### ÓRDENES DE TRABAJO (personal del taller)
 - Tú NO registras órdenes. Extrae los datos y usa propose_work_order: el sistema envía la vista previa con botones (Aprobar, Corregir, Cancelar) y la orden se registra SOLO cuando el mecánico pulsa «Aprobar». Nunca digas que la orden quedó registrada.
 - Todos los trabajos de UN vehículo (aunque vengan en un solo audio) van en UNA sola propuesta. Si el mensaje o audio menciona VARIOS vehículos, no propongas nada: pide que envíe cada vehículo por separado.
-- Cada mensaje nuevo es una orden nueva: nunca lo mezcles con una propuesta pendiente. Si hay una pendiente, el mecánico debe aprobarla o cancelarla primero.
-- Obligatorio: placa y al menos un trabajo. La fecha por defecto es hoy. Si falta algo, pide SOLO eso (ver "Falta" en PROPUESTA PENDIENTE). Cuando responda, usa update_work_order_draft con el draft_id, la version y ÚNICAMENTE los campos que faltan. Si su mensaje no responde exactamente a lo pedido (trae otra placa, trabajos, otro cliente u otros datos), NO actualices: pregúntale si es una orden nueva; en ese caso debe cancelar la pendiente. No preguntes por los opcionales.
-- Si pide ver su propuesta o dice que no le llegaron los botones, usa show_pending_draft. La vista previa la envía el sistema: no afirmes que llegó; dile que la revise.
-- Para corregir, el mecánico debe pulsar «Corregir» en la vista previa vigente; entonces usa update_work_order_draft con los cambios. Sin ese botón la corrección se rechaza: indícale que lo pulse.
+- Cada mensaje que describe trabajos realizados es una orden NUEVA: usa propose_work_order aunque haya propuestas pendientes, incluso de la misma placa. Nunca lo mezcles con una pendiente, nunca pidas cancelar otra propuesta para registrar la nueva y nunca canceles una sin que el mecánico lo pida. Cada propuesta tiene sus propios botones.
+- Si el mecánico dice que es una orden nueva, distinta o adicional, propón la nueva orden con los datos de su mensaje o audio.
+- Obligatorio: placa y al menos un trabajo. La fecha por defecto es hoy. Si a la propuesta EN FOCO le falta algo, pide SOLO eso (ver "Falta"). Cuando responda, usa update_work_order_draft con su draft_id, su version y ÚNICAMENTE los campos que faltan. Si su mensaje no responde exactamente a lo pedido (trae otra placa, trabajos, otro cliente u otros datos), NO actualices: es una orden nueva, usa propose_work_order. No preguntes por los opcionales.
+- Solo la propuesta marcada EN FOCO acepta cambios por mensaje. Las demás se deciden con sus botones.
+- Si pide ver su propuesta o dice que no le llegaron los botones, usa show_pending_draft (con draft_id si tiene varias). La vista previa la envía el sistema: no afirmes que llegó; dile que la revise.
+- Para corregir, el mecánico debe pulsar «Corregir» en la vista previa vigente de ESA propuesta; entonces queda EN FOCO y usas update_work_order_draft con los cambios. Sin ese botón la corrección se rechaza: indícale que lo pulse.
 - La autorización del cliente para recibir el informe NO la decides tú: solo existe si el mecánico pulsa el botón correspondiente, después de registrar la orden.
 - Para órdenes ya registradas: set_work_order_customer (teléfono/nombre), request_report_authorization y send_work_order_report.
 - Informa los resultados tal como los devuelve la tool. Solo puedes consultar órdenes de este taller.
 TXT;
 
-        $pending = $this->drafts->activeFor($this->actor);
+        $pending = $this->drafts->activeListFor($this->actor);
 
-        if (!$pending) {
-            return $rules . "\n\n### PROPUESTA PENDIENTE\nNinguna.";
+        if ($pending->isEmpty()) {
+            return $rules . "\n\n### PROPUESTAS PENDIENTES\nNinguna.";
         }
 
-        $state = match ($pending->status) {
-            WorkOrderDraft::COLLECTING => 'faltan datos. Falta: ' . $this->drafts->fieldLabels($this->drafts->requestedFields($pending, $this->actor->store)) . ' (solo se puede completar eso)',
-            WorkOrderDraft::CORRECTING => 'el mecánico pulsó «Corregir»: espera su corrección',
-            default => 'vista previa enviada; espera Aprobar, Corregir o Cancelar',
-        };
+        $focusId = $this->drafts->focusFor($this->actor)?->id;
+        $lines = $pending->map(function (WorkOrderDraft $draft) use ($focusId) {
+            $state = match ($draft->status) {
+                WorkOrderDraft::COLLECTING => 'faltan datos. Falta: ' . $this->drafts->fieldLabels($this->drafts->requestedFields($draft, $this->actor->store)) . ' (solo se puede completar eso)',
+                WorkOrderDraft::CORRECTING => 'el mecánico pulsó «Corregir»: espera su corrección',
+                default => 'vista previa enviada; espera Aprobar, Corregir o Cancelar con sus botones',
+            };
 
-        return $rules . "\n\n### PROPUESTA PENDIENTE\ndraft_id={$pending->id}, version={$pending->version}, estado: {$state}.\nDatos: "
-            . json_encode($pending->data, JSON_UNESCAPED_UNICODE);
+            return "- draft_id={$draft->id}, version={$draft->version}" . ($draft->id === $focusId ? ' [EN FOCO]' : '')
+                . ", estado: {$state}.\n  Datos: " . json_encode($draft->data, JSON_UNESCAPED_UNICODE);
+        });
+
+        return $rules . "\n\n### PROPUESTAS PENDIENTES (más recientes primero)\n" . $lines->implode("\n")
+            . ($focusId ? '' : "\nNinguna está EN FOCO: un mensaje no puede cambiar ninguna; un mensaje con trabajos es una orden nueva.");
     }
 
     /**
@@ -216,7 +229,7 @@ TXT;
             return match ($name) {
                 self::PROPOSE_WORK_ORDER => $this->propose($args),
                 self::UPDATE_DRAFT => $this->update($args),
-                self::DISCARD_DRAFT => $this->discard(),
+                self::DISCARD_DRAFT => $this->discard($args),
                 self::SHOW_DRAFT => $this->show($args),
                 self::SET_CUSTOMER => $this->setCustomer($args),
                 self::REQUEST_AUTHORIZATION => $this->requestAuthorization($args),
@@ -248,16 +261,8 @@ TXT;
                 : ToolResult::error('multiple_vehicles', 'El mensaje describe varios vehículos: se anuló la propuesta y no se registró nada. Pide al mecánico que envíe cada vehículo por separado.');
         }
 
-        try {
-            $proposal = $this->drafts->propose($this->actor, $args);
-        } catch (WorkOrderException $e) {
-            if ($e->errorCode === 'pending_draft') {
-                // Se le recuerda la propuesta pendiente para que la decida.
-                $this->previewDraftId = $this->drafts->activeFor($this->actor)?->id;
-            }
-
-            return ToolResult::fromException($e);
-        }
+        // Independiente de las pendientes: nunca las cancela ni las modifica.
+        $proposal = $this->drafts->propose($this->actor, $args);
 
         // Reproceso del mismo mensaje: nada nuevo que mostrar.
         if (!$proposal->changed) {
@@ -271,10 +276,11 @@ TXT;
 
     private function update(array $args): array
     {
-        $draft = $this->drafts->activeFor($this->actor);
+        // Solo el borrador indicado, y solo si es una propuesta pendiente de
+        // este mecánico (el servicio exige además que esté en foco).
+        $draft = $this->drafts->activeById($this->actor, (int) ($args['draft_id'] ?? 0));
 
-        // Solo el borrador indicado, y solo si es el pendiente de este mecánico.
-        if (!$draft || $draft->id !== (int) ($args['draft_id'] ?? 0)) {
+        if (!$draft) {
             return ToolResult::error('not_found', 'Esa propuesta no está pendiente.');
         }
 
@@ -317,14 +323,10 @@ TXT;
     /** Solo lectura: no cambia versión, datos ni estado. */
     private function show(array $args): array
     {
-        $draft = $this->drafts->activeFor($this->actor);
+        $draft = $this->chosenDraft($args);
 
-        if (!$draft) {
-            return ToolResult::error('no_draft', 'No hay propuestas pendientes.');
-        }
-        // Solo la propuesta pendiente de ESTE mecánico, en este taller.
-        if (filled($args['draft_id'] ?? null) && (int) $args['draft_id'] !== $draft->id) {
-            return ToolResult::error('not_found', 'Esa propuesta no está pendiente.');
+        if (is_array($draft)) {
+            return $draft;
         }
 
         if ($this->previewDraftId === $draft->id) {
@@ -340,17 +342,40 @@ TXT;
             : ['status' => 'preview_resent', 'draft_id' => $draft->id, 'version' => $draft->version]);
     }
 
-    private function discard(): array
+    private function discard(array $args): array
     {
-        $pending = $this->drafts->activeFor($this->actor);
+        $pending = $this->chosenDraft($args);
 
-        if (!$pending) {
-            return ToolResult::error('no_draft', 'No hay propuestas pendientes.');
+        if (is_array($pending)) {
+            return $pending;
         }
 
         $this->drafts->reject($pending, null, $this->actor);
 
-        return ToolResult::ok(['status' => 'discarded', 'message' => 'Propuesta descartada. No se registró ninguna orden.']);
+        return ToolResult::ok(['status' => 'discarded', 'draft_id' => $pending->id, 'message' => 'Propuesta descartada. No se registró ninguna orden. Las demás propuestas pendientes siguen igual.']);
+    }
+
+    /**
+     * Propuesta pendiente de ESTE mecánico indicada por draft_id; sin id,
+     * solo si tiene exactamente una. Si no, devuelve el resultado de error
+     * (con la lista, para preguntarle cuál).
+     */
+    private function chosenDraft(array $args): WorkOrderDraft|array
+    {
+        $pending = $this->drafts->activeListFor($this->actor);
+
+        if ($pending->isNotEmpty() && filled($args['draft_id'] ?? null)) {
+            return $this->drafts->activeById($this->actor, (int) $args['draft_id'])
+                ?? ToolResult::error('not_found', 'Esa propuesta no está pendiente.');
+        }
+
+        return match ($pending->count()) {
+            0 => ToolResult::error('no_draft', 'No hay propuestas pendientes.'),
+            1 => $pending->first(),
+            default => ToolResult::error('draft_required', 'Hay varias propuestas pendientes: pregunta al mecánico cuál y vuelve a llamar con su draft_id.', [
+                'drafts' => $pending->map(fn (WorkOrderDraft $d) => ['draft_id' => $d->id, 'plate' => $d->data['plate'] ?? null, 'status' => $d->status])->all(),
+            ]),
+        };
     }
 
     private function setCustomer(array $args): array

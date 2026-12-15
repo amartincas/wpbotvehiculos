@@ -282,33 +282,35 @@ describe('captura y aprobación por WhatsApp', function () {
         apMessage(AP_MECHANIC, 'ABC123 cambio de aceite');
         $first = WorkOrderDraft::sole();
 
-        // Segundo mensaje con la misma placa mientras la primera sigue pendiente.
-        $provider = apPropose(['plate' => 'ABC123', 'services' => [['description' => 'Cambio de aceite'], ['description' => 'Frenos']]], 'Primero aprueba o cancela la pendiente.');
+        // Segundo mensaje con la misma placa mientras la primera sigue pendiente:
+        // es otra propuesta, independiente; la primera no cambia.
+        $provider = apPropose(['plate' => 'ABC123', 'services' => [['description' => 'Frenos']]]);
         apMessage(AP_MECHANIC, 'ABC123 frenos');
+        $second = WorkOrderDraft::latest('id')->first();
 
-        expect(apToolResults($provider)[0]['error']['code'])->toBe('pending_draft')
-            ->and(WorkOrderDraft::count())->toBe(1)
-            ->and($first->fresh()->data['services'])->toHaveCount(1)
-            ->and($first->fresh()->version)->toBe(1);
+        expect(apToolResults($provider)[0]['data']['status'])->toBe('preview_queued')
+            ->and(WorkOrderDraft::count())->toBe(2)
+            ->and($second->id)->not->toBe($first->id)
+            ->and($first->fresh()->only(['status', 'version']))->toBe(['status' => WorkOrderDraft::PROPOSED, 'version' => 1])
+            ->and($first->fresh()->data['services'])->toBe([['description' => 'Cambio de aceite', 'cost' => null]]);
 
         apPress(AP_MECHANIC, "wod:ok:{$first->id}:1");
-        apPropose(['plate' => 'ABC123', 'services' => [['description' => 'Frenos']]]);
-        apMessage(AP_MECHANIC, 'ABC123 frenos');
-        apPress(AP_MECHANIC, 'wod:ok:' . WorkOrderDraft::latest('id')->first()->id . ':1');
+        apPress(AP_MECHANIC, "wod:ok:{$second->id}:1");
 
         expect(WorkOrder::orderBy('id')->get()->map(fn ($o) => $o->items->pluck('description')->all())->all())
             ->toBe([['Cambio de aceite'], ['Frenos']]);
     });
 
-    it('un borrador pendiente bloquea una nueva orden y se reenvía su vista previa para decidirla', function () {
+    it('un borrador pendiente no bloquea una nueva orden de otra placa ni se cancela', function () {
         apPropose(['plate' => 'ABC123', 'services' => [['description' => 'Aceite']]]);
         apMessage(AP_MECHANIC, 'ABC123 aceite');
 
-        $provider = apPropose(['plate' => 'XYZ987', 'services' => [['description' => 'Frenos']]], 'Primero aprueba o cancela la anterior.');
+        $provider = apPropose(['plate' => 'XYZ987', 'services' => [['description' => 'Frenos']]]);
         apMessage(AP_MECHANIC, 'XYZ987 frenos');
 
-        expect(apToolResults($provider)[0]['error']['code'])->toBe('pending_draft')
-            ->and(WorkOrderDraft::sole()->data['plate'])->toBe('ABC123')
+        expect(apToolResults($provider)[0]['data']['status'])->toBe('preview_queued')
+            ->and(WorkOrderDraft::orderBy('id')->get()->map(fn ($d) => [$d->data['plate'], $d->status])->all())
+            ->toBe([['ABC123', WorkOrderDraft::PROPOSED], ['XYZ987', WorkOrderDraft::PROPOSED]])
             ->and(apPreviews(AP_MECHANIC))->toHaveCount(2)
             ->and(WorkOrder::count())->toBe(0);
     });
@@ -906,5 +908,314 @@ describe('recuperación de la propuesta pendiente (show_pending_draft)', functio
             ->and(WorkOrderReportDelivery::count())->toBe(1)
             ->and($order->fresh()->report_authorization_id)->toBe(WorkOrderReportAuthorization::sole()->id)
             ->and($draft->fresh()->status)->toBe(WorkOrderDraft::APPROVED);
+    });
+});
+
+describe('varias propuestas pendientes por mecánico', function () {
+    function apDrafts(): \Illuminate\Support\Collection
+    {
+        return WorkOrderDraft::orderBy('id')->get();
+    }
+
+    it('caso real: con una propuesta pendiente de la misma placa, un audio de orden nueva crea otra propuesta y no exige cancelar la anterior', function () {
+        apPropose(['plate' => 'CPP019', 'services' => [['description' => 'Cambio de aceite', 'cost' => 120000]]]);
+        apMessage(AP_MECHANIC, 'CPP019 cambio de aceite 120 mil');
+        $first = WorkOrderDraft::sole();
+
+        $this->transcript = 'orden de trabajo para el vehículo de placas cpp 019, cambio de pastillas de freno delantera 180 mil pesos, '
+            . 'rectificación de discos delanteros 70 mil pesos, revisión y limpieza del sistema de frenos 30 mil pesos';
+        $provider = apPropose([
+            'plate' => 'CPP 019',
+            'services' => [
+                ['description' => 'Cambio de pastillas de freno delanteras', 'cost' => 180000],
+                ['description' => 'Rectificación de discos delanteros', 'cost' => 70000],
+                ['description' => 'Revisión y limpieza del sistema de frenos', 'cost' => 30000],
+            ],
+        ]);
+        apMessage(AP_MECHANIC, null, 'wamid.audio.cpp', 'audio', 'media-cpp');
+
+        [$a, $b] = apDrafts()->all();
+        expect(apToolResults($provider)[0]['data']['status'])->toBe('preview_queued')
+            ->and(apDrafts())->toHaveCount(2)
+            ->and([$a->data['plate'], $b->data['plate']])->toBe(['CPP019', 'CPP019'])
+            ->and($a->only(['id', 'status', 'version']))->toBe(['id' => $first->id, 'status' => WorkOrderDraft::PROPOSED, 'version' => 1])
+            ->and($a->data['services'])->toHaveCount(1)
+            ->and($b->only(['status', 'version']))->toBe(['status' => WorkOrderDraft::PROPOSED, 'version' => 1])
+            ->and($b->data['services'])->toHaveCount(3)
+            // Cada una con su vista previa y sus propios botones.
+            ->and(apPreviews(AP_MECHANIC))->toHaveCount(2)
+            ->and(apButtons(apPreviews(AP_MECHANIC)[0]))->toBe(["wod:ok:{$a->id}:1", "wod:edit:{$a->id}:1", "wod:no:{$a->id}:1"])
+            ->and(apButtons(apPreviews(AP_MECHANIC)[1]))->toBe(["wod:ok:{$b->id}:1", "wod:edit:{$b->id}:1", "wod:no:{$b->id}:1"]);
+
+        // La IA ve ambas propuestas y la regla de que una orden nueva no exige cancelar.
+        $prompt = $provider->calls[0]['messages'][0]['content'];
+        expect($prompt)->toContain("draft_id={$a->id}")
+            ->toContain('nunca pidas cancelar otra propuesta para registrar la nueva');
+    });
+
+    it('cada propuesta se aprueba por separado: dos órdenes independientes de la misma placa', function () {
+        apPropose(['plate' => 'CPP019', 'services' => [['description' => 'Cambio de aceite']]]);
+        apMessage(AP_MECHANIC, 'CPP019 aceite');
+        apPropose(['plate' => 'CPP019', 'services' => [['description' => 'Pastillas de freno']]]);
+        apMessage(AP_MECHANIC, 'CPP019 pastillas');
+        [$a, $b] = apDrafts()->all();
+
+        // Aprobar la segunda no toca la primera.
+        apPress(AP_MECHANIC, "wod:ok:{$b->id}:1");
+        expect($b->fresh()->status)->toBe(WorkOrderDraft::APPROVED)
+            ->and($a->fresh()->only(['status', 'version']))->toBe(['status' => WorkOrderDraft::PROPOSED, 'version' => 1])
+            ->and(WorkOrder::count())->toBe(1);
+
+        apPress(AP_MECHANIC, "wod:ok:{$a->id}:1");
+        apPress(AP_MECHANIC, "wod:ok:{$a->id}:1"); // doble pulsación: idempotente
+
+        $orders = WorkOrder::orderBy('id')->get();
+        expect($orders)->toHaveCount(2)
+            ->and($orders->map(fn ($o) => [$o->vehicle->plate, $o->items->pluck('description')->all()])->all())
+            ->toBe([['CPP019', ['Pastillas de freno']], ['CPP019', ['Cambio de aceite']]])
+            ->and($a->fresh()->work_order_id)->toBe($orders[1]->id)
+            ->and($b->fresh()->work_order_id)->toBe($orders[0]->id);
+    });
+
+    it('una nueva solicitud para una placa con orden registrada nunca modifica esa orden', function () {
+        apPropose(['plate' => 'CPP019', 'services' => [['description' => 'Cambio de aceite', 'cost' => 100000]]]);
+        apMessage(AP_MECHANIC, 'CPP019 aceite');
+        apPress(AP_MECHANIC, 'wod:ok:' . WorkOrderDraft::sole()->id . ':1');
+        $order = WorkOrder::sole();
+        $snapshot = [$order->revision, $order->items->pluck('description')->all(), $order->total()];
+
+        apPropose(['plate' => 'CPP019', 'services' => [['description' => 'Pastillas de freno', 'cost' => 180000]]]);
+        apMessage(AP_MECHANIC, 'CPP019 pastillas 180 mil');
+
+        $order->refresh()->load('items');
+        expect([$order->revision, $order->items->pluck('description')->all(), $order->total()])->toBe($snapshot)
+            ->and(WorkOrder::count())->toBe(1)
+            ->and(WorkOrderDraft::latest('id')->first()->status)->toBe(WorkOrderDraft::PROPOSED);
+    });
+
+    it('Cancelar y Corregir actúan solo sobre su propuesta; al corregir otra, la anterior vuelve a propuesta con sus botones vigentes', function () {
+        apPropose(['plate' => 'ABC123', 'services' => [['description' => 'Aceite']]]);
+        apMessage(AP_MECHANIC, 'ABC123 aceite');
+        apPropose(['plate' => 'ABC123', 'services' => [['description' => 'Frenos']]]);
+        apMessage(AP_MECHANIC, 'ABC123 frenos');
+        apPropose(['plate' => 'XYZ987', 'services' => [['description' => 'Llantas']]]);
+        apMessage(AP_MECHANIC, 'XYZ987 llantas');
+        [$a, $b, $c] = apDrafts()->all();
+
+        apPress(AP_MECHANIC, "wod:no:{$c->id}:1");
+        apPress(AP_MECHANIC, "wod:edit:{$b->id}:1");
+        expect(apDrafts()->pluck('status')->all())->toBe([WorkOrderDraft::PROPOSED, WorkOrderDraft::CORRECTING, WorkOrderDraft::REJECTED]);
+
+        apPress(AP_MECHANIC, "wod:edit:{$a->id}:1");
+        expect(apDrafts()->pluck('status')->all())->toBe([WorkOrderDraft::CORRECTING, WorkOrderDraft::PROPOSED, WorkOrderDraft::REJECTED])
+            ->and(apDrafts()->pluck('version')->all())->toBe([1, 1, 1]);
+
+        // Los botones de la que dejó de estar en corrección siguen valiendo.
+        apPress(AP_MECHANIC, "wod:ok:{$b->id}:1");
+        expect($b->fresh()->status)->toBe(WorkOrderDraft::APPROVED)
+            ->and(WorkOrder::sole()->items->pluck('description')->all())->toBe(['Frenos'])
+            ->and($a->fresh()->status)->toBe(WorkOrderDraft::CORRECTING);
+    });
+
+    it('un mensaje solo cambia la propuesta en foco: nunca otra de las pendientes', function () {
+        apPropose(['plate' => 'ABC123', 'services' => [['description' => 'Aceite', 'cost' => 80000]]]);
+        apMessage(AP_MECHANIC, 'ABC123 aceite');
+        apPropose(['plate' => 'ABC123', 'services' => [['description' => 'Frenos', 'cost' => 50000]]]);
+        apMessage(AP_MECHANIC, 'ABC123 frenos');
+        [$a, $b] = apDrafts()->all();
+        apPress(AP_MECHANIC, "wod:edit:{$a->id}:1");
+
+        // La IA intenta cambiar la otra propuesta: se rechaza y no cambia nada.
+        $provider = apUpdate(['draft_id' => $b->id, 'version' => 1, 'services' => [['description' => 'Frenos', 'cost' => 60000]]]);
+        apMessage(AP_MECHANIC, 'eran 60 mil');
+        expect(apToolResults($provider)[0]['error']['code'])->toBe('correction_not_requested')
+            ->and($b->fresh()->only(['status', 'version']))->toBe(['status' => WorkOrderDraft::PROPOSED, 'version' => 1]);
+
+        // La propuesta en foco sí acepta la corrección.
+        apUpdate(['draft_id' => $a->id, 'version' => 1, 'services' => [['description' => 'Aceite', 'cost' => 85000]]]);
+        apMessage(AP_MECHANIC, 'el aceite eran 85 mil');
+        expect($a->fresh()->only(['status', 'version']))->toBe(['status' => WorkOrderDraft::PROPOSED, 'version' => 2])
+            ->and($b->fresh()->version)->toBe(1);
+    });
+
+    it('una propuesta incompleta anterior deja de estar en foco cuando llega otra orden: un mensaje no la completa', function () {
+        apPropose(['plate' => 'ABC123']); // faltan trabajos
+        apMessage(AP_MECHANIC, 'ABC123');
+        $incomplete = WorkOrderDraft::sole();
+        expect($incomplete->status)->toBe(WorkOrderDraft::COLLECTING)
+            ->and(app(WorkOrderDraftService::class)->focusFor(WorkOrderActor::whatsapp($this->mechanic))?->id)->toBe($incomplete->id);
+
+        apPropose(['plate' => 'XYZ987', 'services' => [['description' => 'Frenos']]]);
+        apMessage(AP_MECHANIC, 'XYZ987 frenos');
+
+        $provider = apUpdate(['draft_id' => $incomplete->id, 'version' => 1, 'services' => [['description' => 'Aceite']]]);
+        apMessage(AP_MECHANIC, 'aceite');
+
+        expect(apToolResults($provider)[0]['error']['code'])->toBe('not_in_focus')
+            ->and($incomplete->fresh()->only(['status', 'version']))->toBe(['status' => WorkOrderDraft::COLLECTING, 'version' => 1])
+            ->and(app(WorkOrderDraftService::class)->focusFor(WorkOrderActor::whatsapp($this->mechanic)))->toBeNull();
+    });
+
+    it('descartar con varias pendientes exige indicar cuál y solo descarta esa', function () {
+        apPropose(['plate' => 'ABC123', 'services' => [['description' => 'Aceite']]]);
+        apMessage(AP_MECHANIC, 'ABC123 aceite');
+        apPropose(['plate' => 'XYZ987', 'services' => [['description' => 'Frenos']]]);
+        apMessage(AP_MECHANIC, 'XYZ987 frenos');
+        [$a, $b] = apDrafts()->all();
+
+        $provider = apScript(ScriptedAIProvider::tool(WorkshopTools::DISCARD_DRAFT, []), ScriptedAIProvider::text('¿Cuál?'));
+        apMessage(AP_MECHANIC, 'cancela la propuesta');
+        expect(apToolResults($provider)[0]['error']['code'])->toBe('draft_required')
+            ->and(array_column(apToolResults($provider)[0]['error']['details']['drafts'], 'draft_id'))->toBe([$b->id, $a->id])
+            ->and(apDrafts()->pluck('status')->unique()->all())->toBe([WorkOrderDraft::PROPOSED]);
+
+        apScript(ScriptedAIProvider::tool(WorkshopTools::DISCARD_DRAFT, ['draft_id' => $a->id]), ScriptedAIProvider::text('Listo.'));
+        apMessage(AP_MECHANIC, 'cancela la de ABC123');
+        expect(apDrafts()->pluck('status')->all())->toBe([WorkOrderDraft::REJECTED, WorkOrderDraft::PROPOSED]);
+    });
+
+    it('cada propuesta conserva su propio vencimiento', function () {
+        apPropose(['plate' => 'ABC123', 'services' => [['description' => 'Aceite']]]);
+        apMessage(AP_MECHANIC, 'ABC123 aceite');
+        $this->travel(12)->hours();
+        apPropose(['plate' => 'ABC123', 'services' => [['description' => 'Frenos']]]);
+        apMessage(AP_MECHANIC, 'ABC123 frenos');
+        [$a, $b] = apDrafts()->all();
+
+        $this->travel(13)->hours();
+        apPress(AP_MECHANIC, "wod:ok:{$a->id}:1");
+        apPress(AP_MECHANIC, "wod:ok:{$b->id}:1");
+
+        expect($a->fresh()->isActive())->toBeFalse()
+            ->and($a->fresh()->work_order_id)->toBeNull()
+            ->and($b->fresh()->status)->toBe(WorkOrderDraft::APPROVED)
+            ->and(WorkOrder::sole()->items->pluck('description')->all())->toBe(['Frenos']);
+    });
+
+    it('reprocesar el mismo mensaje con otras propuestas pendientes no crea una propuesta duplicada', function () {
+        apPropose(['plate' => 'XYZ987', 'services' => [['description' => 'Frenos']]]);
+        apMessage(AP_MECHANIC, 'XYZ987 frenos');
+        $args = ['plate' => 'ABC123', 'services' => [['description' => 'Aceite']]];
+        apPropose($args);
+        apMessage(AP_MECHANIC, 'ABC123 aceite', 'wamid.repeat');
+        $provider = apPropose($args);
+        apMessage(AP_MECHANIC, 'ABC123 aceite', 'wamid.repeat');
+
+        expect(apDrafts())->toHaveCount(2)
+            ->and(apToolResults($provider)[0]['data']['status'])->toBe('already_proposed')
+            ->and(apPreviews(AP_MECHANIC))->toHaveCount(2);
+    });
+});
+
+describe('ciclo de vida tras registrar una propuesta', function () {
+    function apPending(): array
+    {
+        return app(WorkOrderDraftService::class)->activeListFor(WorkOrderActor::whatsapp(test()->mechanic))->pluck('id')->all();
+    }
+
+    function apOrderSnapshot(WorkOrder $order): array
+    {
+        $order = $order->fresh()->load('items');
+
+        return [$order->revision, $order->items->pluck('description')->all(), $order->total()];
+    }
+
+    it('al confirmar A queda registrada y deja de estar pendiente; B de la misma placa se crea al instante y da otra orden', function () {
+        apPropose(['plate' => 'CPP019', 'services' => [['description' => 'Cambio de aceite', 'cost' => 100000]]]);
+        apMessage(AP_MECHANIC, 'CPP019 aceite');
+        $a = WorkOrderDraft::sole();
+        apPress(AP_MECHANIC, "wod:ok:{$a->id}:1");
+
+        $a->refresh();
+        expect($a->status)->toBe(WorkOrderDraft::APPROVED)
+            ->and($a->work_order_id)->toBe(WorkOrder::sole()->id)
+            ->and($a->decided_at)->not->toBeNull()
+            ->and($a->isActive())->toBeFalse()
+            ->and(WorkOrderDraft::active()->count())->toBe(0)
+            ->and(apPending())->toBe([]);
+
+        $provider = apPropose(['plate' => 'CPP019', 'services' => [['description' => 'Pastillas de freno', 'cost' => 180000]]]);
+        apMessage(AP_MECHANIC, 'CPP019 pastillas 180 mil');
+        $b = WorkOrderDraft::latest('id')->first();
+
+        expect(apToolResults($provider)[0]['data']['status'])->toBe('preview_queued')
+            ->and($b->id)->not->toBe($a->id)
+            ->and($b->status)->toBe(WorkOrderDraft::PROPOSED)
+            ->and(apPending())->toBe([$b->id])
+            ->and($provider->calls[0]['messages'][0]['content'])->not->toContain("draft_id={$a->id}");
+
+        apPress(AP_MECHANIC, "wod:ok:{$b->id}:1");
+
+        $orders = WorkOrder::orderBy('id')->get();
+        expect($orders)->toHaveCount(2)
+            ->and($orders->map(fn ($o) => [$o->vehicle->plate, $o->items->pluck('description')->all()])->all())
+            ->toBe([['CPP019', ['Cambio de aceite']], ['CPP019', ['Pastillas de freno']]])
+            ->and([$a->fresh()->work_order_id, $b->fresh()->work_order_id])->toBe([$orders[0]->id, $orders[1]->id])
+            ->and(apPending())->toBe([]);
+    });
+
+    it('con una tercera propuesta pendiente, registrar A y B no la altera', function () {
+        apPropose(['plate' => 'XYZ987', 'services' => [['description' => 'Llantas', 'cost' => 400000]]]);
+        apMessage(AP_MECHANIC, 'XYZ987 llantas');
+        $c = WorkOrderDraft::sole();
+        $cBefore = $c->only(['status', 'version', 'data', 'expires_at']);
+
+        apPropose(['plate' => 'CPP019', 'services' => [['description' => 'Cambio de aceite']]]);
+        apMessage(AP_MECHANIC, 'CPP019 aceite');
+        $a = WorkOrderDraft::latest('id')->first();
+        apPress(AP_MECHANIC, "wod:ok:{$a->id}:1");
+        expect(apPending())->toBe([$c->id]);
+
+        apPropose(['plate' => 'CPP019', 'services' => [['description' => 'Pastillas de freno']]]);
+        apMessage(AP_MECHANIC, 'CPP019 pastillas');
+        $b = WorkOrderDraft::latest('id')->first();
+        expect(apPending())->toBe([$b->id, $c->id]);
+        apPress(AP_MECHANIC, "wod:ok:{$b->id}:1");
+
+        expect(WorkOrder::count())->toBe(2)
+            ->and($c->fresh()->only(['status', 'version', 'data', 'expires_at']))->toEqual($cBefore)
+            ->and($c->fresh()->work_order_id)->toBeNull()
+            ->and(apPending())->toBe([$c->id]);
+
+        // C sigue decidiéndose con sus propios botones.
+        apPress(AP_MECHANIC, "wod:ok:{$c->id}:1");
+        expect(WorkOrder::count())->toBe(3)
+            ->and(WorkOrder::latest('id')->first()->items->pluck('description')->all())->toBe(['Llantas']);
+    });
+
+    it('doble confirmación y reprocesamiento del mismo botón no duplican la orden', function () {
+        apPropose(['plate' => 'CPP019', 'services' => [['description' => 'Cambio de aceite']]]);
+        apMessage(AP_MECHANIC, 'CPP019 aceite');
+        $a = WorkOrderDraft::sole();
+
+        apPress(AP_MECHANIC, "wod:ok:{$a->id}:1", 'wamid.ok.1');
+        apPress(AP_MECHANIC, "wod:ok:{$a->id}:1", 'wamid.ok.1'); // reprocesamiento del mismo mensaje
+        apPress(AP_MECHANIC, "wod:ok:{$a->id}:1", 'wamid.ok.2'); // segunda pulsación
+        $order = WorkOrder::sole();
+
+        expect($a->fresh()->work_order_id)->toBe($order->id)
+            ->and($order->items)->toHaveCount(1)
+            ->and(apLastReply(AP_MECHANIC))->toContain("ya estaba registrada como la orden #{$order->id}");
+    });
+
+    it('los botones antiguos de una propuesta registrada se rechazan sin alterar la orden', function () {
+        apPropose(['plate' => 'CPP019', 'services' => [['description' => 'Cambio de aceite', 'cost' => 100000]]]);
+        apMessage(AP_MECHANIC, 'CPP019 aceite');
+        $a = WorkOrderDraft::sole();
+        apPress(AP_MECHANIC, "wod:ok:{$a->id}:1");
+        $order = WorkOrder::sole();
+        $snapshot = apOrderSnapshot($order);
+
+        apPress(AP_MECHANIC, "wod:edit:{$a->id}:1");
+        expect(apLastReply(AP_MECHANIC))->toContain('ya fue aprobada, cancelada o venció');
+
+        apPress(AP_MECHANIC, "wod:no:{$a->id}:1");
+        expect(apLastReply(AP_MECHANIC))->toContain('ya fue aprobada');
+
+        expect($a->fresh()->status)->toBe(WorkOrderDraft::APPROVED)
+            ->and($a->fresh()->work_order_id)->toBe($order->id)
+            ->and(WorkOrder::count())->toBe(1)
+            ->and(apOrderSnapshot($order))->toBe($snapshot)
+            ->and(apPending())->toBe([]);
     });
 });
