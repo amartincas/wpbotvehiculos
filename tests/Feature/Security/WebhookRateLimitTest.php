@@ -32,7 +32,9 @@ beforeEach(function () {
 
 function drainAvailableJobs(): void
 {
-    test()->artisan('queue:work', ['connection' => 'database', '--stop-when-empty' => true, '--sleep' => 0]);
+    // --memory alto: en la batería completa el proceso de PHPUnit ya supera
+    // los 128 MB por defecto y el worker se detendría tras el primer job.
+    test()->artisan('queue:work', ['connection' => 'database', '--stop-when-empty' => true, '--sleep' => 0, '--memory' => 2048]);
 }
 
 function repliesSentTo(string $phone): array
