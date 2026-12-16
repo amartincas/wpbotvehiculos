@@ -210,7 +210,7 @@ it('propuesta en corrección: aparece como destino, se corrige con revise() y se
     csShare(CS_MECHANIC, [csContact('Erika', ['+57 300 784 0549'])]);
 
     // Solo la propuesta EN FOCO (en corrección); la otra pendiente no.
-    expect(collect(csOptions(CS_MECHANIC))->filter(fn ($id) => str_contains($id, ':d'))->values()->all())
+    expect(collect(csOptions(CS_MECHANIC))->filter(fn ($id) => preg_match('/:d\d+:\d+$/', $id) === 1)->values()->all())
         ->toBe([collect(csOptions(CS_MECHANIC))->first(fn ($id) => str_contains($id, ":d{$draft->id}:1"))]);
 
     csPress(CS_MECHANIC, csOption(CS_MECHANIC, ":d{$draft->id}:1"));
