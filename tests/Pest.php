@@ -149,6 +149,21 @@ function storeToday(?\App\Models\Store $store = null): \Carbon\CarbonInterface
     return now()->setTimezone($store?->localTimezone() ?? \App\Models\Store::DEFAULT_TIMEZONE);
 }
 
+/**
+ * Finaliza una orden abierta mediante el servicio (acción explícita): por
+ * defecto, el gestor que la abrió o el usuario del panel que la creó. El
+ * informe solo se envía con la orden finalizada.
+ */
+function finalizeOrder(\App\Models\WorkOrder $order, ?\App\Services\Workshop\WorkOrderActor $actor = null): \App\Models\WorkOrder
+{
+    $order = $order->fresh(['createdByManager.store', 'store']);
+    $actor ??= $order->createdByManager
+        ? \App\Services\Workshop\WorkOrderActor::whatsapp($order->createdByManager)
+        : \App\Services\Workshop\WorkOrderActor::panel($order->store, \App\Models\User::findOrFail($order->created_by_user_id));
+
+    return app(\App\Services\Workshop\WorkOrderService::class)->finalize($order, $actor)->order;
+}
+
 /** Plantilla de informe de orden aprobada (plataforma). */
 function approvedReportTemplate(): \App\Models\WhatsAppTemplate
 {

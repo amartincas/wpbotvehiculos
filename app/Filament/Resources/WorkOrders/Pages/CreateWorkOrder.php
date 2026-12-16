@@ -32,7 +32,7 @@ class CreateWorkOrder extends CreateRecord
         parent::mount();
 
         if ($id = request()->integer('draft')) {
-            $draft = WorkOrderDraft::query()->findOrFail($id);
+            $draft = WorkOrderDraft::query()->opening()->findOrFail($id);
             abort_unless($draft->isActive(), 404);
 
             $this->draftId = $draft->id;
@@ -46,7 +46,7 @@ class CreateWorkOrder extends CreateRecord
 
         $data = $this->form->getState();
         $user = Auth::user();
-        $draft = $this->draftId ? WorkOrderDraft::query()->find($this->draftId) : null;
+        $draft = $this->draftId ? WorkOrderDraft::query()->opening()->find($this->draftId) : null;
         // Un usuario de taller siempre propone en SU taller (el campo no se le muestra).
         $store = $draft?->store ?? ($user->is_super_admin ? Store::findOrFail($data['store_id'] ?? 0) : $user->store);
 

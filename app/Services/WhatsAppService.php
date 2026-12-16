@@ -276,6 +276,80 @@ class WhatsAppService
         }
     }
 
+    /** Resultados de sendRawBody(). */
+    public const OUTCOME_ACCEPTED = 'accepted';
+    public const OUTCOME_REJECTED = 'rejected';
+    public const OUTCOME_UNKNOWN = 'unknown';
+
+    /**
+     * Envía un cuerpo HTTP YA SERIALIZADO, byte a byte (Http::withBody, sin
+     * volver a codificar), al endpoint del phone_number_id indicado. Lo usa
+     * el informe de órdenes, cuyo cuerpo es una instantánea validada por hash.
+     *
+     * El respaldo de credenciales (withCredentialFallback) solo cambia el
+     * token: el cuerpo, el destinatario y el endpoint son los mismos.
+     *
+     * Resultado:
+     * - accepted: 2xx con WAMID (se guarda en el mensaje local de inmediato);
+     * - rejected: Meta respondió sin aceptarlo, o no se llegó a conectar
+     *   (DNS / conexión rechazada): el mensaje NO salió;
+     * - unknown: timeout, conexión cortada, 5xx sin error de Meta, 2xx sin
+     *   WAMID o excepción tras iniciar la petición: Meta pudo aceptarlo.
+     *
+     * @return array{outcome: string, wamid: ?string, detail: ?string}
+     */
+    public static function sendRawBody(string $phoneNumberId, string $body, ?int $messageId = null): array
+    {
+        self::$lastSendFailure = null;
+
+        if (!self::ensureCredentials('sendReport')) {
+            return ['outcome' => self::OUTCOME_REJECTED, 'wamid' => null, 'detail' => 'Número central de WhatsApp sin configurar.'];
+        }
+
+        try {
+            [$response] = self::withCredentialFallback('sendReport', fn (WhatsAppCredentials $credentials) => Http::withToken($credentials->accessToken)
+                ->timeout(15)
+                ->withBody($body, 'application/json')
+                ->post(self::graphUrl($phoneNumberId . '/messages')), ['message_id' => $messageId]);
+        } catch (\Illuminate\Http\Client\ConnectionException $e) {
+            // cURL 6 (DNS) y 7 (conexión rechazada): la petición nunca salió.
+            $neverSent = (bool) preg_match('/cURL error (6|7):/', $e->getMessage());
+            Log::error('WhatsApp report send connection error', ['message_id' => $messageId, 'never_sent' => $neverSent, ...LogContext::exception($e)]);
+
+            return ['outcome' => $neverSent ? self::OUTCOME_REJECTED : self::OUTCOME_UNKNOWN, 'wamid' => null, 'detail' => 'Sin respuesta de Meta (' . class_basename($e) . ').'];
+        } catch (\Throwable $e) {
+            Log::error('WhatsApp report send error', ['message_id' => $messageId, ...LogContext::exception($e)]);
+
+            return ['outcome' => self::OUTCOME_UNKNOWN, 'wamid' => null, 'detail' => 'Error al enviar (' . class_basename($e) . ').'];
+        }
+
+        if ($response->successful()) {
+            $wamid = data_get($response->json(), 'messages.0.id');
+
+            if (!$wamid) {
+                return ['outcome' => self::OUTCOME_UNKNOWN, 'wamid' => null, 'detail' => 'Meta respondió sin identificador de mensaje.'];
+            }
+
+            // De inmediato: si el proceso cae después, el WAMID permite conciliar.
+            if ($messageId !== null) {
+                WhatsAppStatusTracker::trackWamid($messageId, $wamid);
+                \App\Models\WhatsAppMessage::whereKey($messageId)->update(['wamid' => $wamid]);
+            }
+
+            return ['outcome' => self::OUTCOME_ACCEPTED, 'wamid' => $wamid, 'detail' => null];
+        }
+
+        $failure = self::classifyFailure($response);
+        self::$lastSendFailure = $failure;
+        Log::warning('WhatsApp report send failed', ['message_id' => $messageId, 'status' => $response->status(), 'meta_error' => LogContext::metaApiError($response->json())]);
+
+        return [
+            'outcome' => $failure['kind'] === self::FAILURE_UNCERTAIN ? self::OUTCOME_UNKNOWN : self::OUTCOME_REJECTED,
+            'wamid' => null,
+            'detail' => mb_strimwidth((string) ($response->json('error.message') ?? $failure['detail']), 0, 250),
+        ];
+    }
+
     /**
      * Fallo del último envío de ESTE proceso (null si tuvo éxito). Solo
      * metadatos (HTTP y código de Meta), nunca destinatario ni contenido.

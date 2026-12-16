@@ -14,8 +14,11 @@ class ViewWorkOrder extends ViewRecord
     protected function getHeaderActions(): array
     {
         return [
+            WorkOrderPanelActions::finalize(),
             WorkOrderPanelActions::sendReport(),
-            EditAction::make()->label('Corregir orden'),
+            WorkOrderPanelActions::resendReport(),
+            EditAction::make()->label('Corregir orden')
+                ->visible(fn (\App\Models\WorkOrder $record) => WorkOrderPanelActions::canCorrect($record)),
         ];
     }
 }

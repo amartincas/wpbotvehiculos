@@ -132,7 +132,7 @@ describe('captura y aprobación por WhatsApp', function () {
         expect($order->items->pluck('description')->all())->toBe(['Cambio de aceite'])
             ->and($order->report_status)->toBe(WorkOrder::REPORT_PENDING)
             ->and($draft->fresh()->only(['status', 'work_order_id']))->toBe(['status' => 'approved', 'work_order_id' => $order->id])
-            ->and(apLastReply(AP_MECHANIC))->toContain("Orden #{$order->id} registrada")->toContain('no tiene teléfono');
+            ->and(apLastReply(AP_MECHANIC))->toContain("Orden #{$order->id} abierta")->toContain('no tiene teléfono');
     });
 
     it('audio con varios trabajos del mismo vehículo: una sola orden con todos los trabajos', function () {
@@ -295,10 +295,19 @@ describe('captura y aprobación por WhatsApp', function () {
             ->and($first->fresh()->data['services'])->toBe([['description' => 'Cambio de aceite', 'cost' => null]]);
 
         apPress(AP_MECHANIC, "wod:ok:{$first->id}:1");
+
+        // Con la primera ya abierta, «Abrir orden» sobre la segunda no abre: se
+        // avisa y se reenvía la vista previa con «Abrir otra» (confirmación explícita).
         apPress(AP_MECHANIC, "wod:ok:{$second->id}:1");
+        expect(WorkOrder::count())->toBe(1)
+            ->and(apButtons(apPreviews(AP_MECHANIC)->last()))->toBe(["wod:another:{$second->id}:1", "wod:edit:{$second->id}:1", "wod:no:{$second->id}:1"])
+            ->and(apPreviews(AP_MECHANIC)->last()['interactive']['body']['text'])->toContain('Ya hay orden abierta de ABC123');
+
+        apPress(AP_MECHANIC, "wod:another:{$second->id}:1");
 
         expect(WorkOrder::orderBy('id')->get()->map(fn ($o) => $o->items->pluck('description')->all())->all())
-            ->toBe([['Cambio de aceite'], ['Frenos']]);
+            ->toBe([['Cambio de aceite'], ['Frenos']])
+            ->and(WorkOrder::pluck('status')->unique()->all())->toBe([WorkOrder::STATUS_OPEN]);
     });
 
     it('un borrador pendiente no bloquea una nueva orden de otra placa ni se cancela', function () {
@@ -422,7 +431,7 @@ describe('aprobación separada de la autorización del informe', function () {
         // El parámetro inventado no se guarda y la vista previa no ofrece "enviar".
         expect($draft->data)->not->toHaveKey('customer_authorized_report')
             ->and(apPreviews(AP_MECHANIC)[0]['interactive']['action']['buttons'])->toHaveCount(3)
-            ->and(collect(apPreviews(AP_MECHANIC)[0]['interactive']['action']['buttons'])->pluck('reply.title')->all())->toBe(['Aprobar', 'Corregir', 'Cancelar']);
+            ->and(collect(apPreviews(AP_MECHANIC)[0]['interactive']['action']['buttons'])->pluck('reply.title')->all())->toBe(['Abrir orden', 'Corregir', 'Cancelar']);
 
         apPress(AP_MECHANIC, "wod:ok:{$draft->id}:1");
 
@@ -432,7 +441,7 @@ describe('aprobación separada de la autorización del informe', function () {
             ->and(WorkOrderReportAuthorization::count())->toBe(0)
             ->and(WorkOrderReportDelivery::count())->toBe(0)
             ->and(apSent(AP_CUSTOMER))->toHaveCount(0)
-            ->and(apSent(AP_MECHANIC)->where('type', 'text')->pluck('text.body')->last())->toContain('El informe NO se ha enviado');
+            ->and(apSent(AP_MECHANIC)->where('type', 'text')->pluck('text.body')->last())->toContain('El informe solo se envía con la orden finalizada');
 
         // Después llegan, aparte, los botones de autorización.
         $prompt = apSent(AP_MECHANIC)->last();
@@ -440,13 +449,27 @@ describe('aprobación separada de la autorización del informe', function () {
             ->and(apButtons($prompt))->toBe(["woa:yes:{$order->id}:" . AP_CUSTOMER, "woa:no:{$order->id}:" . AP_CUSTOMER]);
     });
 
-    it('la autorización posterior del taller permite el envío y queda registrada como declaración', function () {
+    it('la autorización posterior del taller permite el envío (al finalizar) y queda registrada como declaración', function () {
         apPropose(['plate' => 'ABC123', 'services' => [['description' => 'Aceite']], 'customer_phone' => AP_CUSTOMER]);
         apMessage(AP_MECHANIC, 'ABC123 aceite cliente 573001112233');
         apPress(AP_MECHANIC, 'wod:ok:' . WorkOrderDraft::sole()->id . ':1');
         $order = WorkOrder::sole();
 
         apPress(AP_MECHANIC, "woa:yes:{$order->id}:" . AP_CUSTOMER, 'wamid.press');
+
+        // Orden abierta: la declaración queda registrada, pero no se envía nada.
+        expect(WorkOrderReportDelivery::count())->toBe(0)
+            ->and(apSent(AP_CUSTOMER))->toHaveCount(0)
+            ->and(apLastReply(AP_MECHANIC))->toContain('autorización registrada')->toContain('sigue abierta');
+
+        // Finalizar (botón explícito) ofrece «Enviar informe»; enviarlo es otra pulsación.
+        apPress(AP_MECHANIC, "wof:y:{$order->id}:{$order->revision}");
+        $send = apSent(AP_MECHANIC)->last();
+        expect($order->fresh()->status)->toBe(WorkOrder::STATUS_FINALIZED)
+            ->and(apSent(AP_CUSTOMER))->toHaveCount(0)
+            ->and($send['interactive']['action']['buttons'][0]['reply']['title'])->toBe('Enviar informe');
+
+        apPress(AP_MECHANIC, $send['interactive']['action']['buttons'][0]['reply']['id']);
 
         $declaration = WorkOrderReportAuthorization::sole();
         expect($declaration->only(['work_order_id', 'store_id', 'customer_phone', 'declared_by_store_manager_id', 'channel', 'evidence_type', 'evidence_reference']))->toBe([
@@ -466,7 +489,7 @@ describe('aprobación separada de la autorización del informe', function () {
 
     it('con la declaración, el envío sigue exigiendo las condiciones existentes (plantilla o ventana de 24 h)', function () {
         \App\Models\WhatsAppTemplate::query()->update(['meta_status' => 'pending']);
-        $order = app(WorkOrderService::class)->register(WorkOrderActor::whatsapp($this->mechanic), ['plate' => 'ABC123', 'services' => [['description' => 'x']], 'customer_phone' => AP_CUSTOMER])->order;
+        $order = finalizeOrder(app(WorkOrderService::class)->register(WorkOrderActor::whatsapp($this->mechanic), ['plate' => 'ABC123', 'services' => [['description' => 'x']], 'customer_phone' => AP_CUSTOMER])->order);
 
         apPress(AP_MECHANIC, "woa:yes:{$order->id}:" . AP_CUSTOMER);
 
@@ -504,14 +527,15 @@ describe('correcciones y cambio de teléfono', function () {
         $this->actor = WorkOrderActor::whatsapp($this->mechanic);
         $this->orders = app(WorkOrderService::class);
         $this->reports = app(WorkOrderReportService::class);
-        $this->order = $this->orders->register($this->actor, [
+        $this->order = finalizeOrder($this->orders->register($this->actor, [
             'plate' => 'ABC123', 'services' => [['description' => 'Aceite', 'cost' => 80000]], 'mileage' => 85000, 'customer_phone' => AP_CUSTOMER,
-        ], ReportAuthorizationEvidence::whatsappButton('wamid.b', 'x'))->order;
+        ], ReportAuthorizationEvidence::whatsappButton('wamid.b', 'x'))->order);
         $this->reports->request($this->order, $this->actor);
     });
 
     it('corregir placa, fecha, trabajos y kilometraje deja revisión con antes y después, sin borrar ni reenviar', function () {
-        $panelUser = \App\Models\User::factory()->create(['store_id' => $this->storeA->id]);
+        // Orden finalizada: la corrección es exclusiva del superadministrador (I4).
+        $panelUser = \App\Models\User::factory()->create(['store_id' => $this->storeA->id, 'is_super_admin' => true]);
         $sentBefore = apSent(AP_CUSTOMER)->count();
 
         $order = $this->orders->correct($this->order, WorkOrderActor::panel($this->storeA, $panelUser), [
@@ -521,9 +545,9 @@ describe('correcciones y cambio de teléfono', function () {
             'mileage' => 86000,
         ]);
 
-        $revision = $order->revisions()->sole();
+        $revision = $order->revisions()->where('channel', 'panel')->sole();
         expect($order->vehicle->plate)->toBe('ABC124')
-            ->and($order->revision)->toBe(1)
+            ->and($order->revision)->toBe(2)
             ->and($order->items->pluck('description')->all())->toBe(['Aceite', 'Filtro'])
             ->and(array_keys($revision->changes))->toBe(['plate', 'service_date', 'services', 'mileage'])
             ->and($revision->changes['plate'])->toBe(['from' => 'ABC123', 'to' => 'ABC124'])
@@ -540,13 +564,15 @@ describe('correcciones y cambio de teléfono', function () {
         // El reenvío de la versión corregida solo ocurre si se pide explícitamente.
         $resend = $this->reports->request($order, $this->actor);
         expect($resend->ok())->toBeTrue()
-            ->and(WorkOrderReportDelivery::orderBy('id')->pluck('order_revision')->all())->toBe([0, 1]);
+            ->and(WorkOrderReportDelivery::orderBy('id')->pluck('order_revision')->all())->toBe([1, 2]);
     });
 
     it('una corrección sin cambios no crea revisión', function () {
-        $order = $this->orders->correct($this->order, $this->actor, ['mileage' => 85000]);
+        $admin = WorkOrderActor::panel($this->storeA, \App\Models\User::factory()->create(['is_super_admin' => true]));
+        $order = $this->orders->correct($this->order, $admin, ['mileage' => 85000]);
 
-        expect($order->revision)->toBe(0)->and($order->revisions()->count())->toBe(0);
+        // Solo la revisión de la finalización.
+        expect($order->revision)->toBe(1)->and($order->revisions()->count())->toBe(1);
     });
 
     it('cambiar el teléfono anula la declaración: el nuevo número exige declararla de nuevo', function () {
@@ -587,7 +613,7 @@ describe('envío del informe', function () {
 
     it('sin teléfono queda pendiente; al agregarlo y declararlo se puede enviar, sin duplicar la orden', function () {
         $orders = app(WorkOrderService::class);
-        $order = $orders->register($this->actor, ['plate' => 'ABC123', 'services' => [['description' => 'x']]])->order;
+        $order = finalizeOrder($orders->register($this->actor, ['plate' => 'ABC123', 'services' => [['description' => 'x']]])->order);
 
         expect($this->reports->request($order, $this->actor)->code)->toBe(ReportRequestResult::MISSING_PHONE)
             ->and($order->fresh()->report_status)->toBe(WorkOrder::REPORT_PENDING);
@@ -600,7 +626,7 @@ describe('envío del informe', function () {
     });
 
     it('un envío exitoso no se repite; uno fallido se reintenta; uno en cola bloquea solicitudes simultáneas', function () {
-        $order = app(WorkOrderService::class)->register($this->actor, ['plate' => 'ABC123', 'services' => [['description' => 'x']], 'customer_phone' => AP_CUSTOMER], ReportAuthorizationEvidence::panelAction('t'))->order;
+        $order = finalizeOrder(app(WorkOrderService::class)->register($this->actor, ['plate' => 'ABC123', 'services' => [['description' => 'x']], 'customer_phone' => AP_CUSTOMER], ReportAuthorizationEvidence::panelAction('t'))->order);
 
         $this->metaOk = false;
         expect($this->reports->request($order, $this->actor)->ok())->toBeTrue();
@@ -619,17 +645,17 @@ describe('envío del informe', function () {
 
     it('el estado del informe es independiente de la orden: un fallo de envío no altera la orden registrada', function () {
         $this->metaOk = false;
-        $order = app(WorkOrderService::class)->register($this->actor, ['plate' => 'ABC123', 'services' => [['description' => 'x']], 'customer_phone' => AP_CUSTOMER], ReportAuthorizationEvidence::panelAction('t'))->order;
+        $order = finalizeOrder(app(WorkOrderService::class)->register($this->actor, ['plate' => 'ABC123', 'services' => [['description' => 'x']], 'customer_phone' => AP_CUSTOMER], ReportAuthorizationEvidence::panelAction('t'))->order);
         $this->reports->request($order, $this->actor);
 
         $order->refresh();
         expect($order->report_status)->toBe(WorkOrder::REPORT_FAILED)
             ->and($order->items)->toHaveCount(1)
-            ->and($order->revision)->toBe(0);
+            ->and($order->revision)->toBe(1);
     });
 
     it('un estado de Meta que llega antes de cerrar el intento se aplica sin retroceder', function () {
-        $order = app(WorkOrderService::class)->register($this->actor, ['plate' => 'ABC123', 'services' => [['description' => 'x']], 'customer_phone' => AP_CUSTOMER], ReportAuthorizationEvidence::panelAction('t'))->order;
+        $order = finalizeOrder(app(WorkOrderService::class)->register($this->actor, ['plate' => 'ABC123', 'services' => [['description' => 'x']], 'customer_phone' => AP_CUSTOMER], ReportAuthorizationEvidence::panelAction('t'))->order);
         // El webhook "delivered" llega mientras el job aún no guardó el wamid en el intento.
         WhatsAppMessage::created(fn (WhatsAppMessage $m) => $m->customer_phone === AP_CUSTOMER
             ? WhatsAppMessage::whereKey($m->id)->update(['delivery_status' => 'delivered'])
@@ -646,7 +672,7 @@ describe('aislamiento entre talleres', function () {
         apPropose(['plate' => 'ABC123', 'services' => [['description' => 'Aceite']], 'customer_phone' => AP_CUSTOMER]);
         apMessage(AP_MECHANIC, 'ABC123 aceite');
         $draft = WorkOrderDraft::sole();
-        $order = app(WorkOrderService::class)->register(WorkOrderActor::whatsapp($this->mechanic), ['plate' => 'XYZ987', 'services' => [['description' => 'x']], 'customer_phone' => AP_CUSTOMER])->order;
+        $order = finalizeOrder(app(WorkOrderService::class)->register(WorkOrderActor::whatsapp($this->mechanic), ['plate' => 'XYZ987', 'services' => [['description' => 'x']], 'customer_phone' => AP_CUSTOMER])->order);
 
         apPress(AP_MECHANIC_B, "wod:ok:{$draft->id}:1");
         apPress(AP_MECHANIC_B, "wod:edit:{$draft->id}:1");
@@ -690,7 +716,7 @@ describe('aislamiento entre talleres', function () {
     });
 
     it('un taller no puede corregir órdenes de otro ni ver sus propuestas en el panel', function () {
-        $order = app(WorkOrderService::class)->register(WorkOrderActor::whatsapp($this->mechanic), ['plate' => 'ABC123', 'services' => [['description' => 'x']]])->order;
+        $order = finalizeOrder(app(WorkOrderService::class)->register(WorkOrderActor::whatsapp($this->mechanic), ['plate' => 'ABC123', 'services' => [['description' => 'x']]])->order);
 
         expect(fn () => app(WorkOrderService::class)->correct($order, WorkOrderActor::whatsapp($this->mechanicB), ['mileage' => 1]))
             ->toThrow(WorkOrderException::class);
@@ -701,7 +727,7 @@ describe('aislamiento entre talleres', function () {
 
         // Panel solo interno: un usuario de taller no entra (403).
         $this->get(\App\Filament\Resources\WorkOrderResource::getUrl('review', ['draft' => $draft]))->assertForbidden();
-        expect($order->fresh()->revision)->toBe(0);
+        expect($order->fresh()->revision)->toBe(1);
     });
 });
 
@@ -848,7 +874,7 @@ describe('recuperación de la propuesta pendiente (show_pending_draft)', functio
 
         expect(apToolResults($provider)[0]['data']['status'])->toBe('preview_queued')
             ->and(apLastReply(AP_MECHANIC))->toContain('No pude enviarte la vista previa')
-            ->and(WhatsAppMessage::where('content', 'like', '%¿Registrar esta orden?%')->value('delivery_status'))->toBe('failed');
+            ->and(WhatsAppMessage::where('content', 'like', '%¿Abrir esta orden?%')->value('delivery_status'))->toBe('failed');
 
         $provider = apShow();
         apMessage(AP_MECHANIC, 'ver propuesta');
@@ -887,7 +913,7 @@ describe('recuperación de la propuesta pendiente (show_pending_draft)', functio
         apMessage(AP_MECHANIC, 'ver propuesta');
 
         // Http::recorded incluye el intento fallido de botones; el último es el que llegó.
-        expect(apPreviews(AP_MECHANIC)->last()['interactive']['body']['text'])->toStartWith('¿Registrar esta orden?')
+        expect(apPreviews(AP_MECHANIC)->last()['interactive']['body']['text'])->toStartWith('¿Abrir esta orden?')
             ->and(WorkOrderDraft::sole()->version)->toBe(1);
     });
 
@@ -905,7 +931,8 @@ describe('recuperación de la propuesta pendiente (show_pending_draft)', functio
         expect(apToolResults($provider)[0]['error']['code'])->toBe('no_draft')
             ->and(WorkOrder::count())->toBe(1)
             ->and(WorkOrderReportAuthorization::count())->toBe(1)
-            ->and(WorkOrderReportDelivery::count())->toBe(1)
+            // Orden abierta: la declaración queda, el envío espera a la finalización.
+            ->and(WorkOrderReportDelivery::count())->toBe(0)
             ->and($order->fresh()->report_authorization_id)->toBe(WorkOrderReportAuthorization::sole()->id)
             ->and($draft->fresh()->status)->toBe(WorkOrderDraft::APPROVED);
     });
@@ -966,8 +993,9 @@ describe('varias propuestas pendientes por mecánico', function () {
             ->and($a->fresh()->only(['status', 'version']))->toBe(['status' => WorkOrderDraft::PROPOSED, 'version' => 1])
             ->and(WorkOrder::count())->toBe(1);
 
-        apPress(AP_MECHANIC, "wod:ok:{$a->id}:1");
-        apPress(AP_MECHANIC, "wod:ok:{$a->id}:1"); // doble pulsación: idempotente
+        // Ya hay una orden abierta de CPP019: abrir otra exige «Abrir otra».
+        apPress(AP_MECHANIC, "wod:another:{$a->id}:1");
+        apPress(AP_MECHANIC, "wod:another:{$a->id}:1"); // doble pulsación: idempotente
 
         $orders = WorkOrder::orderBy('id')->get();
         expect($orders)->toHaveCount(2)
@@ -1039,8 +1067,8 @@ describe('varias propuestas pendientes por mecánico', function () {
     });
 
     it('una propuesta incompleta anterior deja de estar en foco cuando llega otra orden: un mensaje no la completa', function () {
-        apPropose(['plate' => 'ABC123']); // faltan trabajos
-        apMessage(AP_MECHANIC, 'ABC123');
+        apPropose(['services' => [['description' => 'Aceite']]]); // falta la placa (los trabajos ya no son obligatorios para abrir)
+        apMessage(AP_MECHANIC, 'aceite');
         $incomplete = WorkOrderDraft::sole();
         expect($incomplete->status)->toBe(WorkOrderDraft::COLLECTING)
             ->and(app(WorkOrderDraftService::class)->focusFor(WorkOrderActor::whatsapp($this->mechanic))?->id)->toBe($incomplete->id);
@@ -1048,8 +1076,8 @@ describe('varias propuestas pendientes por mecánico', function () {
         apPropose(['plate' => 'XYZ987', 'services' => [['description' => 'Frenos']]]);
         apMessage(AP_MECHANIC, 'XYZ987 frenos');
 
-        $provider = apUpdate(['draft_id' => $incomplete->id, 'version' => 1, 'services' => [['description' => 'Aceite']]]);
-        apMessage(AP_MECHANIC, 'aceite');
+        $provider = apUpdate(['draft_id' => $incomplete->id, 'version' => 1, 'plate' => 'ABC123']);
+        apMessage(AP_MECHANIC, 'ABC123');
 
         expect(apToolResults($provider)[0]['error']['code'])->toBe('not_in_focus')
             ->and($incomplete->fresh()->only(['status', 'version']))->toBe(['status' => WorkOrderDraft::COLLECTING, 'version' => 1])
@@ -1144,7 +1172,7 @@ describe('ciclo de vida tras registrar una propuesta', function () {
             ->and(apPending())->toBe([$b->id])
             ->and($provider->calls[0]['messages'][0]['content'])->not->toContain("draft_id={$a->id}");
 
-        apPress(AP_MECHANIC, "wod:ok:{$b->id}:1");
+        apPress(AP_MECHANIC, "wod:another:{$b->id}:1"); // ya hay una abierta de CPP019
 
         $orders = WorkOrder::orderBy('id')->get();
         expect($orders)->toHaveCount(2)
@@ -1170,7 +1198,7 @@ describe('ciclo de vida tras registrar una propuesta', function () {
         apMessage(AP_MECHANIC, 'CPP019 pastillas');
         $b = WorkOrderDraft::latest('id')->first();
         expect(apPending())->toBe([$b->id, $c->id]);
-        apPress(AP_MECHANIC, "wod:ok:{$b->id}:1");
+        apPress(AP_MECHANIC, "wod:another:{$b->id}:1"); // ya hay una abierta de CPP019
 
         expect(WorkOrder::count())->toBe(2)
             ->and($c->fresh()->only(['status', 'version', 'data', 'expires_at']))->toEqual($cBefore)

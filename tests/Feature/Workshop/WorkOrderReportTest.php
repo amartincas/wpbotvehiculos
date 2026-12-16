@@ -45,6 +45,7 @@ function newOrder(array $overrides = [], bool $declared = false): WorkOrder
         'services' => [['description' => 'Cambio de aceite', 'cost' => 85000]],
         ...$overrides,
     ], $declared ? ReportAuthorizationEvidence::whatsappButton('wamid.btn', 'test') : null)->order;
+    $order = finalizeOrder($order);
 
     // Como al aprobar con «Aprobar y enviar»: declaración + solicitud del informe.
     if ($declared) {
@@ -178,13 +179,14 @@ it('registra un intento fallido y permite reintentarlo sin duplicar la orden', f
     $order = newOrder(['customer_phone' => CUSTOMER], declared: true);
 
     expect($order->fresh()->report_status)->toBe(WorkOrder::REPORT_FAILED)
-        ->and(WorkOrderReportDelivery::sole()->only(['status', 'error']))->toBe(['status' => 'failed', 'error' => 'WhatsApp rechazó el envío.']);
+        ->and(WorkOrderReportDelivery::sole()->only(['status', 'error', 'error_code', 'kind']))->toBe(['status' => 'failed', 'error' => 'Recipient not on WhatsApp', 'error_code' => 'meta_rejected', 'kind' => 'first']);
 
     $this->metaOk = true;
     $retry = $this->reports->request($order, $this->actor);
 
     expect($retry->ok())->toBeTrue()
         ->and(WorkOrderReportDelivery::orderBy('id')->pluck('status')->all())->toBe(['failed', 'sent'])
+        ->and(WorkOrderReportDelivery::orderBy('id')->pluck('kind')->all())->toBe(['first', 'retry'])
         ->and($order->fresh()->report_status)->toBe(WorkOrder::REPORT_SENT)
         ->and(WorkOrder::count())->toBe(1);
 });

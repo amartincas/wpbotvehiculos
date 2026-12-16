@@ -94,10 +94,23 @@ it('el mecánico propone por WhatsApp, aprueba, declara la autorización con el 
 
     pressButton(MECHANIC_A, "woa:yes:{$order->id}:" . OWNER, 'wamid.btn.2');
 
+    // La orden sigue abierta: la declaración queda registrada, el informe no sale.
+    expect($order->fresh()->report_status)->toBe(WorkOrder::REPORT_PENDING)
+        ->and(sentTextsTo(OWNER))->toHaveCount(0);
+
+    // Finalizar (botón) y luego «Enviar informe» (otro botón): finalizar no envía solo.
+    pressButton(MECHANIC_A, "wof:y:{$order->id}:{$order->fresh()->revision}", 'wamid.btn.3');
+    $send = collect(sentTextsTo(MECHANIC_A))->where('type', 'interactive')->last();
+    expect($send['interactive']['action']['buttons'][0]['reply']['title'])->toBe('Enviar informe')
+        ->and(sentTextsTo(OWNER))->toHaveCount(0);
+    pressButton(MECHANIC_A, $send['interactive']['action']['buttons'][0]['reply']['id'], 'wamid.btn.4');
+
     $order->refresh();
     expect($order->store_id)->toBe($this->storeA->id)
         ->and($order->created_by_store_manager_id)->toBe($this->mechanicA->id)
         ->and($order->source_reference)->toBe("draft:{$draft->id}")
+        ->and($order->status)->toBe(WorkOrder::STATUS_FINALIZED)
+        ->and($order->finalized_by_store_manager_id)->toBe($this->mechanicA->id)
         ->and($order->report_status)->toBe(WorkOrder::REPORT_SENT)
         ->and($order->reportAuthorization->evidence_reference)->toBe("wamid.btn.2 woa:yes:{$order->id}:" . OWNER);
 
@@ -124,13 +137,14 @@ it('el taller declarado por el sistema manda: la IA no puede proponer ni registr
 
 it('si faltan datos obligatorios la tool lo indica, no envía vista previa y no guarda ninguna orden', function () {
     $provider = script(
-        ScriptedAIProvider::tool(WorkshopTools::PROPOSE_WORK_ORDER, ['vehicle_count' => 1, 'plate' => 'ABC123', 'services' => []]),
-        ScriptedAIProvider::text('¿Qué trabajo realizaste?'),
+        ScriptedAIProvider::tool(WorkshopTools::PROPOSE_WORK_ORDER, ['vehicle_count' => 1, 'services' => [['description' => 'Aceite']]]),
+        ScriptedAIProvider::text('¿Cuál es la placa?'),
     );
 
-    whatsappFrom(MECHANIC_A, 'ABC123');
+    whatsappFrom(MECHANIC_A, 'cambio de aceite');
 
-    expect(lastToolResult($provider)['data'])->toMatchArray(['status' => 'incomplete', 'missing' => ['trabajos realizados']])
+    // Para abrir solo es obligatoria la placa (los trabajos se exigen al finalizar).
+    expect(lastToolResult($provider)['data'])->toMatchArray(['status' => 'incomplete', 'missing' => ['placa']])
         ->and(collect(sentTextsTo(MECHANIC_A))->where('type', 'interactive'))->toBeEmpty()
         ->and(WorkOrder::count())->toBe(0);
 });
@@ -158,8 +172,8 @@ it('el taller consulta sus órdenes por WhatsApp y no ve las de otro taller (ni 
         ->and(WorkOrderReportDelivery::count())->toBe(0);
 });
 
-it('envío posterior por WhatsApp: agrega el teléfono, el mecánico declara la autorización con el botón y sale el informe', function () {
-    $order = app(WorkOrderService::class)->register(WorkOrderActor::whatsapp($this->mechanicA), ['plate' => 'ABC123', 'services' => [['description' => 'Aceite']]])->order;
+it('envío posterior por WhatsApp: agrega el teléfono a una orden finalizada, el mecánico declara la autorización con el botón y sale el informe', function () {
+    $order = finalizeOrder(app(WorkOrderService::class)->register(WorkOrderActor::whatsapp($this->mechanicA), ['plate' => 'ABC123', 'services' => [['description' => 'Aceite']]])->order);
 
     $provider = script(
         ScriptedAIProvider::tool(WorkshopTools::SET_CUSTOMER, ['order_id' => $order->id, 'customer_phone' => OWNER]),

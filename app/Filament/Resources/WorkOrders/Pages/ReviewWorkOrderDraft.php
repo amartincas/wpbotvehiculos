@@ -15,7 +15,8 @@ use Illuminate\Support\Facades\Auth;
 
 /**
  * Vista previa de una propuesta (panel interno) y decisión explícita:
- * aprobar (solo registra la orden), corregir o cancelar. La página
+ * abrir la orden (no la finaliza), corregir o cancelar. Si el taller ya
+ * tiene órdenes abiertas de esa placa, solo se ofrece «Abrir otra orden». La página
  * guarda la versión que mostró: si la propuesta cambió, no se aprueba.
  */
 class ReviewWorkOrderDraft extends Page
@@ -33,14 +34,14 @@ class ReviewWorkOrderDraft extends Page
     public function mount(int|string $draft): void
     {
         // BelongsToStore: un usuario de taller solo ve propuestas de su taller.
-        $model = WorkOrderDraft::query()->findOrFail($draft);
+        $model = WorkOrderDraft::query()->opening()->findOrFail($draft);
         $this->draftId = $model->id;
         $this->version = $model->version;
     }
 
     public function getDraft(): WorkOrderDraft
     {
-        return WorkOrderDraft::query()->findOrFail($this->draftId);
+        return WorkOrderDraft::query()->opening()->findOrFail($this->draftId);
     }
 
     public function getPreview(): string
@@ -55,12 +56,19 @@ class ReviewWorkOrderDraft extends Page
 
         return [
             Action::make('approve')
-                ->label('Aprobar')
+                ->label('Abrir orden')
                 ->color('success')
                 ->requiresConfirmation()
-                ->modalDescription('Se registra la orden. El informe NO se envía: su autorización y envío son acciones posteriores.')
-                ->visible($open)
+                ->modalDescription('Se abre la orden; se finaliza después con una acción explícita. El informe NO se envía: solo se envía con la orden finalizada.')
+                ->visible(fn () => $open() && !$this->hasOpenOrders())
                 ->action(fn () => $this->approve()),
+            Action::make('approve_another')
+                ->label('Abrir otra orden')
+                ->color('warning')
+                ->requiresConfirmation()
+                ->modalDescription(fn () => 'Ya hay órdenes abiertas de esta placa (' . app(WorkOrderDraftService::class)->openOrdersFor($this->getDraft())->map(fn ($o) => "#{$o->id}")->implode(', ') . '). Ábrela solo si es otra intervención.')
+                ->visible(fn () => $open() && $this->hasOpenOrders())
+                ->action(fn () => $this->approve(openAnother: true)),
             Action::make('correct')
                 ->label('Corregir')
                 ->color('gray')
@@ -79,16 +87,21 @@ class ReviewWorkOrderDraft extends Page
         ];
     }
 
-    private function approve(): void
+    private function hasOpenOrders(): bool
     {
-        $decision = $this->run(fn ($service, $draft, $actor) => $service->approve($draft, $this->version, $actor));
+        return app(WorkOrderDraftService::class)->openOrdersFor($this->getDraft())->isNotEmpty();
+    }
+
+    private function approve(bool $openAnother = false): void
+    {
+        $decision = $this->run(fn ($service, $draft, $actor) => $service->approve($draft, $this->version, $actor, $openAnother));
 
         if (!$decision) {
             return;
         }
 
         Notification::make()
-            ->title($decision->code === DraftDecision::ALREADY_APPROVED ? 'Esta propuesta ya estaba registrada' : "Orden #{$decision->order->id} registrada")
+            ->title($decision->code === DraftDecision::ALREADY_APPROVED ? 'Esta propuesta ya estaba registrada' : "Orden #{$decision->order->id} abierta")
             ->body($decision->report?->message())
             ->success()
             ->send();

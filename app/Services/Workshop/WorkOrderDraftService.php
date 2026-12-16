@@ -26,8 +26,12 @@ use Illuminate\Support\Facades\DB;
  *   otra propuesta. Los botones actúan siempre sobre su propio borrador.
  * - Cada cambio sube la versión: aprobar o corregir una versión anterior
  *   se rechaza.
- * - Aprobar solo registra la orden. La declaración de autorización del
- *   informe y el envío son acciones posteriores e independientes.
+ * - Aprobar ABRE la orden (status open; los trabajos son opcionales): nunca
+ *   la finaliza. Finalizar es otra acción explícita (WorkOrderService::finalize).
+ *   La declaración de autorización del informe y el envío son posteriores e
+ *   independientes; el envío exige la orden finalizada.
+ * - Si el taller ya tiene órdenes abiertas de esa placa, abrir otra exige
+ *   confirmarlo («Abrir otra»): se permiten varias, nunca por descuido.
  * - Aprobar dos veces devuelve la orden ya creada (referencia "draft:{id}").
  * - Taller y mecánico los fija el actor (backend); un borrador de WhatsApp
  *   solo lo decide el mecánico que lo propuso, por WhatsApp.
@@ -38,6 +42,8 @@ class WorkOrderDraftService
     public const ACTION_APPROVE = 'ok';
     public const ACTION_CORRECT = 'edit';
     public const ACTION_REJECT = 'no';
+    /** Abrir aunque ya haya órdenes abiertas de la misma placa (confirmación explícita). */
+    public const ACTION_OPEN_ANOTHER = 'another';
 
     /** Propuestas pendientes que se listan (estado para la IA, ver propuestas). */
     public const MAX_LISTED = 10;
@@ -201,13 +207,16 @@ class WorkOrderDraftService
     }
 
     /**
-     * Aprobación explícita de la versión $version: SOLO registra la orden.
+     * Aprobación explícita de la versión $version: ABRE la orden. Con órdenes
+     * abiertas de la misma placa en el taller exige $openAnother (botón
+     * «Abrir otra»); si no, open_order_exists. Concurrencia: el borrador
+     * bloqueado serializa las aprobaciones y la referencia "draft:{id}" es única.
      *
      * @throws WorkOrderException
      */
-    public function approve(WorkOrderDraft $draft, int $version, WorkOrderActor $actor): DraftDecision
+    public function approve(WorkOrderDraft $draft, int $version, WorkOrderActor $actor, bool $openAnother = false): DraftDecision
     {
-        [$decision, $draft, $order] = DB::transaction(function () use ($draft, $version, $actor) {
+        [$decision, $draft, $order] = DB::transaction(function () use ($draft, $version, $actor, $openAnother) {
             $draft = $this->lockedDraft($draft, $actor);
 
             if ($draft->status === WorkOrderDraft::APPROVED) {
@@ -219,6 +228,11 @@ class WorkOrderDraftService
             // En corrección aún se puede aprobar la MISMA versión mostrada (sin cambios).
             if (!in_array($draft->status, [WorkOrderDraft::PROPOSED, WorkOrderDraft::CORRECTING], true)) {
                 throw new WorkOrderException('incomplete', 'A la propuesta le faltan datos obligatorios.');
+            }
+
+            if (!$openAnother && ($open = $this->openOrdersFor($draft))->isNotEmpty()) {
+                throw new WorkOrderException('open_order_exists', 'Ya hay ' . ($open->count() === 1 ? 'una orden abierta' : "{$open->count()} órdenes abiertas") . " de {$draft->data['plate']} ("
+                    . $open->map(fn ($o) => "#{$o->id}")->implode(', ') . '). Si es otra intervención, confirma con «Abrir otra».');
             }
 
             $result = $this->orders->register($actor->withReference("draft:{$draft->id}"), $draft->data);
@@ -291,7 +305,34 @@ class WorkOrderDraftService
         $next = array_filter([$d['next_service_date'] ?? null, isset($d['next_service_mileage']) ? number_format($d['next_service_mileage'], 0, ',', '.') . ' km' : null]);
         $lines[] = 'Próximo mantenimiento: ' . ($next ? implode(' o ', $next) : '—');
 
+        if (($open = $this->openOrdersFor($draft))->isNotEmpty()) {
+            $lines[] = '';
+            $lines[] = "⚠️ Ya hay orden abierta de {$d['plate']}: " . $open->map(fn ($o) => "#{$o->id} (abierta el {$o->created_at->setTimezone($draft->store->localTimezone())->format('d/m')})")->implode(', ') . '. Abre otra solo si es una intervención distinta.';
+        }
+
         return implode("\n", $lines);
+    }
+
+    /**
+     * Órdenes ABIERTAS del taller del borrador con su misma placa (para
+     * avisar y exigir «Abrir otra»). Nunca se elige ni se reutiliza una.
+     */
+    public function openOrdersFor(WorkOrderDraft $draft): \Illuminate\Support\Collection
+    {
+        $plate = $draft->data['plate'] ?? null;
+
+        if (blank($plate)) {
+            return collect();
+        }
+
+        return \App\Models\WorkOrder::withoutGlobalScope('store')
+            ->where('store_id', $draft->store_id)
+            ->open()
+            ->whereHas('vehicle', fn ($q) => $q->where('plate', $plate))
+            // La propia orden de este borrador (carrera de aprobación) no es «otra».
+            ->where(fn ($q) => $q->whereNull('source_reference')->orWhere('source_reference', '!=', "draft:{$draft->id}"))
+            ->orderBy('id')
+            ->get(['id', 'created_at']);
     }
 
     /** Botones de decisión de la versión vigente (id => título). */
@@ -299,7 +340,11 @@ class WorkOrderDraftService
     {
         $id = fn (string $action) => self::BUTTON_PREFIX . "{$action}:{$draft->id}:{$draft->version}";
 
-        return [$id(self::ACTION_APPROVE) => 'Aprobar', $id(self::ACTION_CORRECT) => 'Corregir', $id(self::ACTION_REJECT) => 'Cancelar'];
+        $open = $this->openOrdersFor($draft)->isNotEmpty()
+            ? [$id(self::ACTION_OPEN_ANOTHER) => 'Abrir otra']
+            : [$id(self::ACTION_APPROVE) => 'Abrir orden'];
+
+        return [...$open, $id(self::ACTION_CORRECT) => 'Corregir', $id(self::ACTION_REJECT) => 'Cancelar'];
     }
 
     /**
@@ -321,9 +366,9 @@ class WorkOrderDraftService
 Envíame solo ese dato o pulsa «Cancelar» si es otra orden.";
             $buttons = [$id => 'Cancelar'];
         } else {
-            $question = "¿Registrar esta orden?
-«Aprobar» solo registra la orden: el informe al cliente se autoriza y se envía después, por separado.
-«Corregir» te pedirá el cambio y generará una nueva versión para aprobar.";
+            $question = "¿Abrir esta orden?
+«Abrir orden» la deja ABIERTA mientras dura la intervención; se finaliza después, de forma explícita. El informe al cliente solo se envía con la orden finalizada.
+«Corregir» te pedirá el cambio y generará una nueva versión.";
             $buttons = $this->buttons($draft);
         }
 
@@ -370,7 +415,7 @@ Envíame solo ese dato o pulsa «Cancelar» si es otra orden.";
     /** @return array{action: string, draft_id: int, version: int}|null */
     public static function parseButton(string $replyId): ?array
     {
-        if (!preg_match('/^wod:(ok|edit|no):(\d+):(\d+)$/', $replyId, $m)) {
+        if (!preg_match('/^wod:(ok|another|edit|no):(\d+):(\d+)$/', $replyId, $m)) {
             return null;
         }
 
@@ -379,8 +424,8 @@ Envíame solo ese dato o pulsa «Cancelar» si es otra orden.";
 
     /**
      * Datos que el sistema está pidiendo para un borrador en collecting:
-     * obligatorios vacíos (placa, trabajos) e inválidos. Es lo único que un
-     * mensaje posterior puede completar.
+     * la placa si falta (los trabajos no son obligatorios para abrir) y los
+     * inválidos. Es lo único que un mensaje posterior puede completar.
      *
      * @return list<string>  claves de campo
      */
@@ -389,9 +434,6 @@ Envíame solo ese dato o pulsa «Cancelar» si es otra orden.";
         $fields = [];
         if (blank($draft->data['plate'] ?? null)) {
             $fields[] = 'plate';
-        }
-        if (($draft->data['services'] ?? []) === []) {
-            $fields[] = 'services';
         }
 
         return array_values(array_unique([...$fields, ...$this->orders->inspect($store, $draft->data)['invalid']]));
@@ -500,7 +542,9 @@ Envíame solo ese dato o pulsa «Cancelar» si es otra orden.";
      */
     private function assertOwnDraft(WorkOrderDraft $draft, WorkOrderActor $actor): void
     {
-        $own = $draft->store_id === $actor->store->id
+        // Las propuestas de cambios (kind amend) las decide WorkOrderAmendmentService.
+        $own = $draft->kind === WorkOrderDraft::KIND_OPEN
+            && $draft->store_id === $actor->store->id
             && $draft->channel === $actor->channel
             && (!$actor->isWhatsapp() || $draft->store_manager_id === $actor->manager?->id);
 
@@ -519,6 +563,7 @@ Envíame solo ese dato o pulsa «Cancelar» si es otra orden.";
             ->where('channel', $actor->channel)
             ->where('store_manager_id', $actor->manager?->id)
             ->where('user_id', $actor->user?->id)
+            ->opening()
             ->active();
     }
 

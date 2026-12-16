@@ -26,17 +26,35 @@ class WorkOrderDraft extends Model
     public const REJECTED = 'rejected';
     public const EXPIRED = 'expired';
 
+    /** Solo kind amend: la orden cambió (o se finalizó) antes de confirmar; exige nueva vista previa. */
+    public const STALE = 'stale';
+
     public const ACTIVE = [self::COLLECTING, self::PROPOSED, self::CORRECTING];
 
     public const TTL_HOURS = 24;
 
+    /** Propuesta de ABRIR una orden nueva. */
+    public const KIND_OPEN = 'open';
+
+    /**
+     * Propuesta de CAMBIOS sobre una orden abierta (work_order_id). En
+     * collecting espera que el gestor elija la orden (varias abiertas de la
+     * placa); data = {plate, operations, result}.
+     */
+    public const KIND_AMEND = 'amend';
+
+    public const AMEND_TTL_MINUTES = 30;
+
     protected $guarded = ['id'];
+
+    protected $attributes = ['kind' => self::KIND_OPEN];
 
     protected function casts(): array
     {
         return [
             'data' => 'array',
             'version' => 'integer',
+            'base_revision' => 'integer',
             'decided_at' => 'datetime',
             'expires_at' => 'datetime',
         ];
@@ -55,6 +73,21 @@ class WorkOrderDraft extends Model
     public function scopeActive(Builder $query): Builder
     {
         return $query->whereIn('status', self::ACTIVE)->where('expires_at', '>', now());
+    }
+
+    public function scopeOpening(Builder $query): Builder
+    {
+        return $query->where('kind', self::KIND_OPEN);
+    }
+
+    public function scopeAmendments(Builder $query): Builder
+    {
+        return $query->where('kind', self::KIND_AMEND);
+    }
+
+    public function isAmendment(): bool
+    {
+        return $this->kind === self::KIND_AMEND;
     }
 
     public function isActive(): bool

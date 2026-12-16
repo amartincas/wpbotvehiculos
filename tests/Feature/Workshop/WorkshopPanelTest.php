@@ -146,12 +146,21 @@ it('agrega el teléfono después y envía el informe con la acción, sin duplica
         'plate' => 'DDD444', 'services' => [['description' => 'Alineación']],
     ])->order;
 
+    // Orden abierta: no se ofrece el envío. El teléfono se agrega mientras
+    // sigue abierta (una finalizada solo la corrige el superadministrador, I4).
+    Livewire::test(ListWorkOrders::class)->assertActionHidden(TestAction::make('send_report')->table($order));
+
     $undo = Repeater::fake();
     Livewire::test(EditWorkOrder::class, ['record' => $order->getRouteKey()])
         ->fillForm(['customer_phone' => '573001112233', 'customer_name' => 'Ana', 'declare_report_authorization' => true])
         ->call('save')
         ->assertHasNoFormErrors();
     $undo();
+
+    // «Finalizar orden» es la acción explícita.
+    Livewire::test(\App\Filament\Resources\WorkOrders\Pages\ViewWorkOrder::class, ['record' => $order->getRouteKey()])
+        ->callAction('finalize_order');
+    expect($order->fresh()->only(['status', 'finalized_by_user_id']))->toBe(['status' => WorkOrder::STATUS_FINALIZED, 'finalized_by_user_id' => $this->userA->id]);
 
     expect($order->fresh()->report_status)->toBe(WorkOrder::REPORT_PENDING);
 
@@ -161,6 +170,29 @@ it('agrega el teléfono después y envía el informe con la acción, sin duplica
         ->and(WorkOrder::withoutGlobalScope('store')->count())->toBe(3)
         ->and($order->fresh()->report_status)->toBe(WorkOrder::REPORT_SENT)
         ->and($order->reportDeliveries()->sole()->requested_via)->toBe('panel');
+});
+
+it('«Reenviar informe» crea una entrega nueva y conserva la anterior; solo se ofrece si ya se envió', function () {
+    $order = app(WorkOrderService::class)->register(WorkOrderActor::panel($this->storeA, $this->userA), [
+        'plate' => 'EEE555', 'services' => [['description' => 'Frenos']], 'customer_phone' => '573001112233',
+    ], \App\Services\Workshop\ReportAuthorizationEvidence::panelAction('test'))->order;
+    $order = finalizeOrder($order);
+
+    Livewire::test(ListWorkOrders::class)
+        ->assertActionHidden(TestAction::make('resend_report')->table($order))
+        ->callAction(TestAction::make('send_report')->table($order));
+
+    Livewire::test(ListWorkOrders::class)
+        ->assertActionHidden(TestAction::make('send_report')->table($order->fresh()))
+        ->callAction(TestAction::make('resend_report')->table($order->fresh()));
+
+    $deliveries = $order->reportDeliveries()->reorder('id')->get();
+
+    expect($deliveries->pluck('kind')->all())->toBe(['first', 'resend'])
+        ->and($deliveries->pluck('status')->all())->toBe(['sent', 'sent'])
+        ->and($deliveries->pluck('requested_by_user_id')->unique()->all())->toBe([$this->userA->id])
+        ->and($deliveries->pluck('request_key')->filter()->unique()->count())->toBe(2)
+        ->and($order->fresh()->report_status)->toBe(WorkOrder::REPORT_SENT);
 });
 
 it('las órdenes no se pueden borrar desde el panel', function () {

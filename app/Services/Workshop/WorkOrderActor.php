@@ -43,6 +43,12 @@ final class WorkOrderActor
         return $this->channel === WorkOrder::SOURCE_WHATSAPP;
     }
 
+    /** Superadministrador del panel (único autorizado a corregir órdenes finalizadas). */
+    public function isSuperAdmin(): bool
+    {
+        return (bool) $this->user?->is_super_admin;
+    }
+
     /** Atribución para revisiones y declaraciones. */
     public function attribution(string $managerKey, string $userKey): array
     {

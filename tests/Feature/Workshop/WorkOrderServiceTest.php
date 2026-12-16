@@ -102,7 +102,6 @@ it('valida los datos obligatorios y no guarda nada si faltan', function (array $
 })->with([
     'sin placa' => [['services' => [['description' => 'x']]], 'placa'],
     'placa inválida' => [['plate' => 'A1', 'services' => [['description' => 'x']]], 'placa'],
-    'sin trabajos' => [['plate' => 'ABC123', 'services' => []], 'al menos un trabajo'],
     'trabajo sin descripción' => [['plate' => 'ABC123', 'services' => [['cost' => 1000]]], 'descripción'],
     'fecha futura' => [['plate' => 'ABC123', 'services' => [['description' => 'x']], 'service_date' => '2099-01-01'], 'futura'],
     'teléfono inválido' => [['plate' => 'ABC123', 'services' => [['description' => 'x']], 'customer_phone' => '123'], 'teléfono'],
@@ -141,6 +140,7 @@ it('no requiere confirmación del propietario: aprobada la orden y declarada des
     Http::assertNothingSent();
 
     $order = $this->service->declareReportAuthorization($order, $actor, ReportAuthorizationEvidence::whatsappButton('wamid.btn', "woa:yes:{$order->id}:573001112233"), '573001112233');
+    $order = $this->service->finalize($order, $actor)->order;
     $report = app(\App\Services\Workshop\WorkOrderReportService::class)->request($order, $actor);
 
     // Ningún mensaje de confirmación al propietario: solo el informe.

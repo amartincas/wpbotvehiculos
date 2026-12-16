@@ -41,6 +41,7 @@ it('enviar un informe no envía la invitación comercial ni la habilita', functi
     $order = app(WorkOrderService::class)->register($actor, [
         'plate' => 'ABC123', 'services' => [['description' => 'Aceite']], 'customer_phone' => PROSPECT,
     ], \App\Services\Workshop\ReportAuthorizationEvidence::whatsappButton('wamid.btn', 'test'))->order;
+    $order = finalizeOrder($order);
     app(\App\Services\Workshop\WorkOrderReportService::class)->request($order, $actor);
 
     expect(sentTemplates())->toBe(['informe_orden'])

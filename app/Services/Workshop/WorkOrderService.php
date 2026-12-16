@@ -11,6 +11,7 @@ use App\Models\WorkOrderReportAuthorization;
 use App\Models\WorkOrderRevision;
 use App\Services\Identity\IdentityService;
 use App\Support\Phone;
+use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Validator;
 
@@ -18,7 +19,13 @@ use Illuminate\Support\Facades\Validator;
  * Órdenes de trabajo de un taller. Toda validación y escritura pasa por aquí.
  *
  * - register() solo se invoca al APROBAR una propuesta (WorkOrderDraftService):
- *   la IA nunca crea órdenes definitivas.
+ *   la IA nunca crea órdenes definitivas. Aprobar ABRE la orden (status open,
+ *   trabajos opcionales); finalize() la cierra de forma explícita.
+ * - Una orden abierta la puede modificar y finalizar cualquier gestor activo
+ *   y autorizado de su taller (assertOwnOrder es por taller). Una finalizada
+ *   no admite modificaciones ordinarias (amend); el cliente (updateCustomer)
+ *   y la corrección administrativa del panel (correct, solo el
+ *   superadministrador) siguen permitidos.
  * - La autorización para el informe es una DECLARACIÓN del taller, hecha con
  *   una acción explícita (botón / acción del panel) y guardada aparte de los
  *   consentimientos del cliente.
@@ -51,9 +58,7 @@ class WorkOrderService
         if (blank($input['plate'] ?? null)) {
             $missing[] = 'placa';
         }
-        if ($input['services'] === []) {
-            $missing[] = 'trabajos realizados';
-        }
+        // Abrir la orden no exige trabajos: se exigen al finalizar.
 
         $today = $this->today($store);
         $input['service_date'] = filled($input['service_date'] ?? null) ? $input['service_date'] : $today;
@@ -71,25 +76,285 @@ class WorkOrderService
     }
 
     /**
-     * Crea la orden definitiva a partir de datos aprobados. Idempotente por
-     * referencia (p. ej. "draft:{id}"). Con $declaration queda registrada la
-     * declaración del taller; el envío lo solicita quien llama.
+     * ABRE la orden (status open) a partir de datos aprobados; los trabajos
+     * son opcionales. Idempotente por referencia (p. ej. "draft:{id}"),
+     * también entre procesos: si otra solicitud ganó el índice único de
+     * source_reference, devuelve esa orden. Con $declaration queda registrada
+     * la declaración del taller; el envío lo solicita quien llama (y solo
+     * procede cuando la orden esté finalizada).
      *
      * @throws WorkOrderException
      */
     public function register(WorkOrderActor $actor, array $input, ?ReportAuthorizationEvidence $declaration = null): WorkOrderResult
     {
         if ($actor->reference && ($existing = $this->findByReference($actor->reference))) {
-            if ($existing->store_id !== $actor->store->id) {
-                throw new WorkOrderException('duplicate_reference', 'Referencia ya usada.');
-            }
-
-            return new WorkOrderResult($existing, false);
+            return $this->existingForReference($existing, $actor);
         }
 
-        $data = $this->validateComplete($actor->store, $input);
+        $data = $this->validateComplete($actor->store, $input, requireItems: false);
 
-        $order = DB::transaction(function () use ($actor, $data, $declaration) {
+        try {
+            $order = $this->createOpen($actor, $data, $declaration);
+        } catch (UniqueConstraintViolationException $e) {
+            // Carrera entre procesos con la misma referencia: gana una sola orden.
+            $existing = $actor->reference ? $this->findByReference($actor->reference, locking: true) : null;
+
+            if (!$existing) {
+                throw $e;
+            }
+
+            return $this->existingForReference($existing, $actor);
+        }
+
+        // El informe se solicita aparte (tras confirmar la transacción de quien llama).
+        return new WorkOrderResult($order->fresh(['items', 'vehicle']), true);
+    }
+
+    /**
+     * Finalización explícita y transaccional. Exige al menos un trabajo y,
+     * con $expectedRevision, que la orden no haya cambiado desde que se
+     * mostró. Idempotente: una orden ya finalizada se devuelve sin cambios
+     * (alreadyFinalized). No envía el informe ni toca su autorización.
+     *
+     * @throws WorkOrderException
+     */
+    public function finalize(WorkOrder $order, WorkOrderActor $actor, ?int $expectedRevision = null): FinalizeResult
+    {
+        $this->assertOwnOrder($order, $actor);
+
+        return DB::transaction(function () use ($order, $actor, $expectedRevision) {
+            $order = WorkOrder::withoutGlobalScope('store')->with(['items', 'vehicle'])->lockForUpdate()->findOrFail($order->id);
+
+            if ($order->isFinalized()) {
+                return new FinalizeResult($order, alreadyFinalized: true);
+            }
+
+            if ($expectedRevision !== null && $expectedRevision !== (int) $order->revision) {
+                throw new WorkOrderException('stale_version', "La orden #{$order->id} cambió desde que se mostró: revisa la versión vigente antes de finalizar.");
+            }
+
+            if ($order->items->isEmpty()) {
+                throw new WorkOrderException('no_items', "La orden #{$order->id} no tiene trabajos: agrega al menos uno antes de finalizarla.");
+            }
+
+            // Estado y fecha en la misma escritura (CHECK de M2b).
+            $order->forceFill([
+                'status' => WorkOrder::STATUS_FINALIZED,
+                'finalized_at' => now(),
+                ...$actor->attribution('finalized_by_store_manager_id', 'finalized_by_user_id'),
+                'revision' => $order->revision + 1,
+            ])->save();
+
+            WorkOrderRevision::create([
+                'work_order_id' => $order->id,
+                'store_id' => $order->store_id,
+                'revision' => $order->revision,
+                ...$actor->attribution('changed_by_store_manager_id', 'changed_by_user_id'),
+                'channel' => $actor->channel,
+                'changes' => ['status' => ['from' => WorkOrder::STATUS_OPEN, 'to' => WorkOrder::STATUS_FINALIZED]],
+            ]);
+
+            WorkOrderReportService::syncReportStatus($order->id);
+
+            return new FinalizeResult($order->fresh(['items', 'vehicle']), alreadyFinalized: false);
+        });
+    }
+
+    /**
+     * Modificación ordinaria de una orden ABIERTA (trabajos, kilometraje,
+     * observaciones, próximo mantenimiento) por cualquier gestor del taller.
+     * Protegida por revisión + huella: la orden debe seguir en
+     * $expectedRevision y cada trabajo editado o retirado (y las
+     * observaciones reemplazadas) debe coincidir con la huella de lo que se
+     * mostró; si no, stale_version. No acepta placa ni cliente (el cliente
+     * va por updateCustomer). Conserva la autorización del informe.
+     *
+     * Operaciones (las posiciones se refieren SIEMPRE a la versión mostrada,
+     * no al resultado de operaciones anteriores del mismo lote):
+     * - add_item{description, cost?}            al final, en orden;
+     * - edit_item{position, expected, description?, cost?};
+     * - remove_item{position, expected};
+     * - set_mileage{mileage};
+     * - set_notes{notes, expected}              reemplaza el texto completo;
+     * - set_next_service{date?, mileage?}       solo las claves presentes.
+     * expected = itemFingerprint() del trabajo o notesFingerprint() de las
+     * observaciones vigentes.
+     *
+     * @throws WorkOrderException
+     */
+    public function amend(WorkOrder $order, WorkOrderActor $actor, int $expectedRevision, array $operations): WorkOrder
+    {
+        $this->assertOwnOrder($order, $actor);
+
+        return DB::transaction(function () use ($order, $actor, $expectedRevision, $operations) {
+            $order = WorkOrder::withoutGlobalScope('store')->with(['items', 'vehicle'])->lockForUpdate()->findOrFail($order->id);
+            $this->assertOpen($order);
+
+            if ($expectedRevision !== (int) $order->revision) {
+                throw new WorkOrderException('stale_version', "La orden #{$order->id} cambió desde que se mostró: revisa la versión vigente.");
+            }
+
+            $data = $this->validateComplete($order->store, $this->amendedData($order, $operations), requireItems: false);
+
+            return $this->applyChanges($order, $actor, $data, null);
+        });
+    }
+
+    /**
+     * Resultado que tendría amend() sobre la versión ACTUAL de la orden, sin
+     * guardar nada (vista previa). Mismas validaciones que amend().
+     *
+     * @return array datos normalizados (formato currentData)
+     *
+     * @throws WorkOrderException
+     */
+    public function previewAmendment(WorkOrder $order, WorkOrderActor $actor, array $operations): array
+    {
+        $this->assertOwnOrder($order, $actor);
+        $this->assertOpen($order);
+
+        return $this->validateComplete($order->store, $this->amendedData($order, $operations), requireItems: false);
+    }
+
+    /** Huella de un trabajo tal como se mostró (descripción y costo). */
+    public static function itemFingerprint(array $item): string
+    {
+        $cost = isset($item['cost']) && $item['cost'] !== null && $item['cost'] !== '' ? round((float) $item['cost'], 2) : null;
+
+        return substr(hash('sha256', json_encode([trim((string) ($item['description'] ?? '')), $cost === null ? null : number_format($cost, 2, '.', '')])), 0, 16);
+    }
+
+    /** Huella del texto completo de las observaciones vigentes (null = sin observaciones). */
+    public static function notesFingerprint(?string $notes): string
+    {
+        return substr(hash('sha256', (string) $notes), 0, 16);
+    }
+
+    /** Campos que amend() puede cambiar, en formato comparable (vista previa ↔ resultado guardado). */
+    public static function amendableSnapshot(array $data): array
+    {
+        return [
+            'services' => array_map(fn ($s) => [trim((string) $s['description']), isset($s['cost']) && $s['cost'] !== null ? number_format((float) $s['cost'], 2, '.', '') : null], array_values((array) ($data['services'] ?? []))),
+            'mileage' => isset($data['mileage']) ? (int) $data['mileage'] : null,
+            'notes' => $data['notes'] ?? null,
+            'next_service_date' => $data['next_service_date'] ?? null,
+            'next_service_mileage' => isset($data['next_service_mileage']) ? (int) $data['next_service_mileage'] : null,
+        ];
+    }
+
+    /** @throws WorkOrderException si la orden ya está finalizada */
+    public function assertOpen(WorkOrder $order): void
+    {
+        if (!$order->isOpen()) {
+            throw new WorkOrderException('order_finalized', "La orden #{$order->id} está finalizada: no admite cambios.");
+        }
+    }
+
+    private function existingForReference(WorkOrder $existing, WorkOrderActor $actor): WorkOrderResult
+    {
+        if ($existing->store_id !== $actor->store->id) {
+            throw new WorkOrderException('duplicate_reference', 'Referencia ya usada.');
+        }
+
+        return new WorkOrderResult($existing, false);
+    }
+
+    /**
+     * Aplica un lote de operaciones sobre la versión actual (ver amend()).
+     *
+     * @throws WorkOrderException
+     */
+    private function amendedData(WorkOrder $order, array $operations): array
+    {
+        $data = $this->currentData($order);
+        $items = $data['services'];
+        $invalid = fn (string $why) => new WorkOrderException('invalid_operation', $why);
+        $stale = fn (string $what) => new WorkOrderException('stale_version', "{$what} de la orden #{$order->id} ya no es lo que se mostró: revisa la versión vigente.");
+        $edited = $removed = $added = $seen = [];
+
+        if ($operations === []) {
+            throw $invalid('No se indicó ningún cambio.');
+        }
+
+        foreach ($operations as $operation) {
+            $operation = (array) $operation;
+            $op = $operation['op'] ?? null;
+
+            if (in_array($op, ['edit_item', 'remove_item'], true)) {
+                $position = filter_var($operation['position'] ?? null, FILTER_VALIDATE_INT);
+
+                if ($position === false || !isset($items[$position - 1])) {
+                    throw $invalid('No existe el trabajo ' . ($operation['position'] ?? '?') . ' en la versión vigente de la orden.');
+                }
+                if (isset($edited[$position]) || isset($removed[$position])) {
+                    throw $invalid("El trabajo {$position} aparece en más de un cambio.");
+                }
+                if (!is_string($operation['expected'] ?? null) || !hash_equals(self::itemFingerprint($items[$position - 1]), $operation['expected'])) {
+                    throw $stale("El trabajo {$position}");
+                }
+            } elseif (in_array($op, ['set_mileage', 'set_notes', 'set_next_service'], true)) {
+                if (isset($seen[$op])) {
+                    throw $invalid('Un mismo dato aparece en más de un cambio.');
+                }
+                $seen[$op] = true;
+            }
+
+            switch ($op) {
+                case 'add_item':
+                    $added[] = ['description' => $operation['description'] ?? '', 'cost' => $operation['cost'] ?? null];
+                    break;
+                case 'edit_item':
+                    if (!array_key_exists('description', $operation) && !array_key_exists('cost', $operation)) {
+                        throw $invalid("Indica qué cambia del trabajo {$position}.");
+                    }
+                    $edited[$position] = [
+                        'description' => array_key_exists('description', $operation) ? $operation['description'] : $items[$position - 1]['description'],
+                        'cost' => array_key_exists('cost', $operation) ? $operation['cost'] : $items[$position - 1]['cost'],
+                    ];
+                    break;
+                case 'remove_item':
+                    $removed[$position] = true;
+                    break;
+                case 'set_mileage':
+                    $data['mileage'] = $operation['mileage'] ?? null;
+                    break;
+                case 'set_notes':
+                    if (!is_string($operation['expected'] ?? null) || !hash_equals(self::notesFingerprint($data['notes']), $operation['expected'])) {
+                        throw $stale('Las observaciones');
+                    }
+                    $data['notes'] = $operation['notes'] ?? null;
+                    break;
+                case 'set_next_service':
+                    if (!array_key_exists('date', $operation) && !array_key_exists('mileage', $operation)) {
+                        throw $invalid('Indica la fecha o el kilometraje del próximo mantenimiento.');
+                    }
+                    if (array_key_exists('date', $operation)) {
+                        $data['next_service_date'] = $operation['date'];
+                    }
+                    if (array_key_exists('mileage', $operation)) {
+                        $data['next_service_mileage'] = $operation['mileage'];
+                    }
+                    break;
+                default:
+                    throw $invalid('Operación no permitida sobre la orden (la placa y el cliente no se cambian aquí).');
+            }
+        }
+
+        $services = [];
+        foreach ($items as $index => $item) {
+            if (!isset($removed[$index + 1])) {
+                $services[] = $edited[$index + 1] ?? $item;
+            }
+        }
+
+        $data['services'] = [...$services, ...$added];
+
+        return $data;
+    }
+
+    private function createOpen(WorkOrderActor $actor, array $data, ?ReportAuthorizationEvidence $declaration): WorkOrder
+    {
+        return DB::transaction(function () use ($actor, $data, $declaration) {
             $vehicle = $this->vehicleFor($data);
             $contact = $data['customer_phone'] ? $this->identity->contactFor($data['customer_phone']) : null;
 
@@ -106,6 +371,8 @@ class WorkOrderService
                 'next_service_mileage' => $data['next_service_mileage'],
                 'source' => $actor->channel,
                 'source_reference' => $actor->reference,
+                // Estado explícito: la columna no tiene valor por defecto (M2b).
+                'status' => WorkOrder::STATUS_OPEN,
                 'created_by_store_manager_id' => $actor->manager?->id,
                 'created_by_user_id' => $actor->user?->id,
             ]);
@@ -122,9 +389,6 @@ class WorkOrderService
 
             return $order;
         });
-
-        // El informe se solicita aparte (tras confirmar la transacción de quien llama).
-        return new WorkOrderResult($order->fresh(['items', 'vehicle']), true);
     }
 
     /**
@@ -153,9 +417,12 @@ class WorkOrderService
     }
 
     /**
-     * Corrige datos de una orden propia (placa, fecha, trabajos, kilometraje,
-     * cliente, observaciones, próximo mantenimiento). Registra la revisión;
-     * nunca envía un informe automáticamente.
+     * Corrección del panel (placa, fecha, trabajos, kilometraje, cliente,
+     * observaciones, próximo mantenimiento). Registra la revisión; nunca
+     * envía un informe ni cambia el estado de la orden. Sobre una orden
+     * finalizada es la excepción administrativa EXCLUSIVA del superadministrador
+     * (forbidden para cualquier otro actor; exige al menos un trabajo); sobre
+     * una abierta rigen los permisos del panel y los trabajos son opcionales.
      *
      * @throws WorkOrderException
      */
@@ -163,9 +430,19 @@ class WorkOrderService
     {
         $this->assertOwnOrder($order, $actor);
 
-        $data = $this->validateComplete($actor->store, $input + $this->currentData($order));
+        return DB::transaction(function () use ($order, $actor, $input, $declaration) {
+            // Estado leído con la orden bloqueada: si se finalizó después de
+            // abrir el formulario, también rige la restricción.
+            $order = WorkOrder::withoutGlobalScope('store')->with(['items', 'vehicle'])->lockForUpdate()->findOrFail($order->id);
 
-        return $this->applyChanges($order, $actor, $data, $declaration);
+            if ($order->isFinalized() && !$actor->isSuperAdmin()) {
+                throw new WorkOrderException('forbidden', "La orden #{$order->id} está finalizada: solo el superadministrador puede corregirla.");
+            }
+
+            $data = $this->validateComplete($actor->store, $input + $this->currentData($order), requireItems: $order->isFinalized());
+
+            return $this->applyChanges($order, $actor, $data, $declaration);
+        });
     }
 
     /**
@@ -252,9 +529,6 @@ class WorkOrderService
                     $order->customer_phone = $contact?->phone;
                     // La declaración era para el número anterior.
                     $order->report_authorization_id = null;
-                    if ($order->report_status !== WorkOrder::REPORT_SENDING) {
-                        $order->report_status = WorkOrder::REPORT_PENDING;
-                    }
                 }
 
                 foreach (['service_date', 'mileage', 'customer_name', 'notes', 'next_service_date', 'next_service_mileage'] as $field) {
@@ -274,6 +548,10 @@ class WorkOrderService
                     'channel' => $actor->channel,
                     'changes' => $diff,
                 ]);
+
+                // Nueva revisión (o destinatario): su informe queda pendiente
+                // de envío; las entregas anteriores siguen como historial.
+                WorkOrderReportService::syncReportStatus($order->id);
 
                 if ($order->customer_contact_id && (isset($diff['customer_phone']) || isset($diff['plate']))) {
                     $this->declareOwnership($order->fresh()->vehicle, Contact::find($order->customer_contact_id), $actor);
@@ -328,14 +606,19 @@ class WorkOrderService
     }
 
     /** @throws WorkOrderException */
-    private function validateComplete(Store $store, array $input): array
+    private function validateComplete(Store $store, array $input, bool $requireItems = true): array
     {
         $today = $this->today($store);
         $input = array_intersect_key($input, array_flip(self::FIELDS));
         $input['service_date'] = filled($input['service_date'] ?? null) ? $input['service_date'] : $today;
         $input['services'] = array_values(array_filter((array) ($input['services'] ?? []), 'is_array'));
 
-        $this->throwIfInvalid(Validator::make($input, $this->rules($today, requireComplete: true), $this->messages()));
+        $rules = $this->rules($today, requireComplete: true);
+        if (!$requireItems) {
+            $rules['services'] = ['array', 'max:30'];
+        }
+
+        $this->throwIfInvalid(Validator::make($input, $rules, $this->messages()));
 
         return $this->normalize($input);
     }
@@ -470,8 +753,11 @@ class WorkOrderService
         ]);
     }
 
-    private function findByReference(string $reference): ?WorkOrder
+    private function findByReference(string $reference, bool $locking = false): ?WorkOrder
     {
-        return WorkOrder::withoutGlobalScope('store')->where('source_reference', $reference)->first();
+        return WorkOrder::withoutGlobalScope('store')
+            ->where('source_reference', $reference)
+            ->when($locking, fn ($q) => $q->sharedLock())
+            ->first();
     }
 }

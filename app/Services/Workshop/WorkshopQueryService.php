@@ -41,6 +41,21 @@ class WorkshopQueryService
             ?? throw new WorkOrderException('not_found', 'Orden no encontrada.');
     }
 
+    /**
+     * Órdenes ABIERTAS del taller para una placa, más antiguas primero. Quien
+     * llama nunca elige una sola por su cuenta: con varias exige selección explícita.
+     */
+    public function openOrders(Store $store, string $plate): Collection
+    {
+        return WorkOrder::withoutGlobalScope('store')
+            ->where('store_id', $store->id)
+            ->open()
+            ->whereHas('vehicle', fn ($q) => $q->where('plate', Vehicle::normalizePlate($plate)))
+            ->with(['vehicle', 'items', 'createdByManager'])
+            ->orderBy('id')
+            ->get();
+    }
+
     /** Órdenes propias de un vehículo (por placa). */
     public function vehicleHistory(Store $store, string $plate): Collection
     {
@@ -89,6 +104,14 @@ class WorkshopQueryService
             }
             $query->whereHas('vehicle', fn ($q) => $q->where('plate', $plate));
             $filters['plate'] = $plate;
+        }
+
+        if (filled($criteria['status'] ?? null)) {
+            if (!array_key_exists($criteria['status'], WorkOrder::STATUSES)) {
+                throw new WorkOrderException('invalid_filters', 'status debe ser open o finalized.');
+            }
+            $query->where('status', $criteria['status']);
+            $filters['status'] = $criteria['status'];
         }
 
         if (filled($criteria['customer'] ?? null)) {

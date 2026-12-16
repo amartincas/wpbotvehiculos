@@ -53,6 +53,12 @@ class ProcessWhatsAppMessage implements ShouldQueue
 
     public const FALLBACK_REPLY = 'Lo siento, estoy experimentando dificultades técnicas. Por favor escríbeme de nuevo en unos minutos.';
 
+    /**
+     * Contactos compartidos (tipo `contacts`), ya acotados por
+     * WorkshopContactHandler::sanitize(). Propiedad con valor por defecto
+     * (no promovida) para que un job encolado antes de este cambio se
+     * deserialice sin error.
+     */
     public array $contacts = [];
 
     public function __construct(
@@ -148,6 +154,33 @@ class ProcessWhatsAppMessage implements ShouldQueue
                 return;
             }
 
+            // Envío / reenvío deliberado del informe: sin IA, con clave de
+            // idempotencia por botón. El handler re-autoriza al gestor.
+            if (\App\Services\Workshop\WorkshopReportHandler::handles($this->replyId)) {
+                app(\App\Services\Workshop\WorkshopReportHandler::class)->handle($this->from, $this->replyId, $this->phoneId);
+
+                return;
+            }
+
+            // Finalización explícita de órdenes abiertas: sin IA. El handler
+            // re-autoriza al gestor y vuelve a validar estado y revisión.
+            if (\App\Services\Workshop\WorkOrderLifecycleHandler::handles($this->replyId)) {
+                app(\App\Services\Workshop\WorkOrderLifecycleHandler::class)->handle($this->from, $this->replyId, $this->phoneId);
+
+                return;
+            }
+
+            // Propuestas de cambios sobre órdenes abiertas (guardar, corregir,
+            // descartar, elegir la orden): sin IA. El handler re-autoriza al
+            // gestor y el servicio vuelve a validar estado, revisión y huellas.
+            if (\App\Services\Workshop\WorkOrderAmendmentHandler::handles($this->replyId)) {
+                app(\App\Services\Workshop\WorkOrderAmendmentHandler::class)->handle($this->from, $this->replyId, $this->phoneId);
+
+                return;
+            }
+
+            // Selección del teléfono de un contacto compartido: sin IA. El
+            // handler re-autoriza el contexto y toma el número de la tarjeta.
             if (WorkshopContactHandler::handles($this->replyId)) {
                 app(WorkshopContactHandler::class)->handle($this->from, $this->replyId, $this->phoneId, $this->messageBody);
 
@@ -187,6 +220,9 @@ class ProcessWhatsAppMessage implements ShouldQueue
                 return;
             }
 
+            // Contacto compartido: solo el personal de un taller puede usarlo
+            // como teléfono del cliente; en otros contextos se ignora (como
+            // antes). Los mensajes en espera solo se registran.
             if ($this->messageType === 'contacts' && $resolution->status !== ContextResolution::SELECTED) {
                 foreach ($resolution->pending as $earlier) {
                     $this->process($context, $agent, $earlier, respond: false);
@@ -350,6 +386,10 @@ class ProcessWhatsAppMessage implements ShouldQueue
     {
         return WhatsAppMessage::query()
             ->inContext($context, $this->from)
+            // Un mensaje que no se confirmó como enviado (en curso, fallido o
+            // con resultado desconocido) no es una comunicación hecha: la IA
+            // no debe leerlo como tal. Sigue en la base para trazabilidad.
+            ->where(fn ($q) => $q->whereNull('delivery_status')->orWhereNotIn('delivery_status', \App\Support\DeliveryStatus::UNCONFIRMED))
             ->orderBy('created_at', 'desc')
             ->orderBy('id', 'desc')
             ->limit(10)

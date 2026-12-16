@@ -15,8 +15,9 @@ use Illuminate\Support\Facades\Log;
 /**
  * Botones del taller por WhatsApp, atendidos SIN IA (acción explícita y
  * estructurada del mecánico):
- * - wod:{ok|edit|no}:{borrador}:{versión}  aprobar (solo registra la orden)
- *   / corregir / cancelar una propuesta de orden,
+ * - wod:{ok|another|edit|no}:{borrador}:{versión}  abrir la orden (solo la
+ *   abre; «another» confirma abrir otra de una placa que ya tiene órdenes
+ *   abiertas) / corregir / cancelar una propuesta de orden,
  * - woa:{yes|no}:{orden}:{teléfono}        declarar (o no) que el cliente
  *   autorizó el informe de una orden ya registrada.
  *
@@ -76,16 +77,19 @@ class WorkshopButtonHandler
         $actor = WorkOrderActor::whatsapp($manager, $wamid);
         $this->save($context, $from, 'user', '[Botón] ' . $this->label($replyId));
 
+        $reportPrompt = null;
+
         try {
             $followUp = null;
             $reply = $draftButton
                 ? $this->handleDraft($draft, $draftButton, $actor, $followUp)
-                : $this->handleAuthorization($order, $authButton, $actor, $wamid, $replyId);
+                : $this->handleAuthorization($order, $authButton, $actor, $wamid, $replyId, $reportPrompt);
         } catch (WorkOrderException $e) {
             $reply = $e->getMessage();
 
-            // Vista previa vieja: se muestra la vigente para decidir sobre ella.
-            if ($e->errorCode === 'stale_version' && in_array($draft?->fresh()?->status, [WorkOrderDraft::PROPOSED, WorkOrderDraft::CORRECTING], true)) {
+            // Vista previa vieja, o ya hay órdenes abiertas de la placa: se
+            // muestra la vigente (con «Abrir otra» si corresponde) para decidir.
+            if (in_array($e->errorCode, ['stale_version', 'open_order_exists'], true) && in_array($draft?->fresh()?->status, [WorkOrderDraft::PROPOSED, WorkOrderDraft::CORRECTING], true)) {
                 $this->reply($context, $from, $reply);
 
                 if (!$this->drafts->sendPreview($draft->fresh(), $from)) {
@@ -102,6 +106,11 @@ class WorkshopButtonHandler
         // Aprobada con teléfono: la autorización del informe se pide APARTE.
         if ($followUp) {
             $this->sendAuthorizationPrompt($followUp, $from);
+        }
+
+        // Informe ya entregado o con resultado desconocido: botón explícito de reenvío.
+        if ($reportPrompt) {
+            app(WorkshopReportHandler::class)->sendPrompt($reportPrompt, $from);
         }
     }
 
@@ -120,14 +129,14 @@ class WorkshopButtonHandler
             return "Escribe qué quieres corregir de la propuesta {$this->drafts->describe($draft)}. Te enviaré una nueva vista previa para aprobar.";
         }
 
-        $decision = $this->drafts->approve($draft, $button['version'], $actor);
+        $decision = $this->drafts->approve($draft, $button['version'], $actor, $button['action'] === WorkOrderDraftService::ACTION_OPEN_ANOTHER);
         $order = $decision->order;
 
         if ($decision->code === DraftDecision::ALREADY_APPROVED) {
             return "Esa propuesta ya estaba registrada como la orden #{$order?->id}. No se creó otra.";
         }
 
-        $text = "✅ Orden #{$order->id} registrada ({$order->vehicle->plate}). El informe NO se ha enviado.
+        $text = "✅ Orden #{$order->id} abierta ({$order->vehicle->plate}). Queda abierta mientras dura la intervención; finalízala cuando termines. El informe solo se envía con la orden finalizada.
 ";
 
         if (!$order->customer_phone) {
@@ -136,11 +145,11 @@ class WorkshopButtonHandler
 
         $followUp = $order;
 
-        return $text . 'Para enviarlo, confirma por separado si el cliente lo autorizó.';
+        return $text . 'Puedes confirmar desde ya si el cliente autorizó recibirlo.';
     }
 
     /** @throws WorkOrderException */
-    private function handleAuthorization(?WorkOrder $order, array $button, WorkOrderActor $actor, ?string $wamid, string $replyId): string
+    private function handleAuthorization(?WorkOrder $order, array $button, WorkOrderActor $actor, ?string $wamid, string $replyId, ?WorkOrder &$reportPrompt = null): string
     {
         if (!$order) {
             throw new WorkOrderException('not_found', 'Orden no encontrada.');
@@ -157,7 +166,12 @@ class WorkshopButtonHandler
             $order = $this->orders->declareReportAuthorization($order, $actor, ReportAuthorizationEvidence::whatsappButton($wamid, $replyId), $button['phone']);
         }
 
-        $result = $this->reports->request($order, $actor);
+        // Clave por pulsación: repetir el mismo botón no crea otra entrega.
+        $result = $this->reports->request($order, $actor, WorkOrderReportService::MODE_SEND, $wamid ? "woa:{$wamid}" : null);
+
+        if (in_array($result->code, [ReportRequestResult::ALREADY_SENT, ReportRequestResult::OUTCOME_UNKNOWN], true)) {
+            $reportPrompt = $order;
+        }
 
         return "Orden #{$order->id}: autorización registrada como declaración del taller.\nInforme: " . ($result->ok() ? $result->message() : ($this->reports->authorizationProblem($order) ?? $result->message()));
     }
@@ -165,7 +179,8 @@ class WorkshopButtonHandler
     private function label(string $replyId): string
     {
         return match (explode(':', $replyId)[1] ?? '') {
-            'ok' => 'Aprobar',
+            'ok' => 'Abrir orden',
+            'another' => 'Abrir otra',
             'edit' => 'Corregir',
             'no' => str_starts_with($replyId, self::AUTH_PREFIX) ? 'No enviar' : 'Cancelar',
             'yes' => 'Autorizó: enviar',

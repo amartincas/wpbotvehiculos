@@ -22,6 +22,18 @@ class EditWorkOrder extends EditRecord
 {
     protected static string $resource = WorkOrderResource::class;
 
+    /**
+     * Además de los permisos del recurso: una orden finalizada solo la corrige
+     * el superadministrador (también si se entra por URL o se llama a save()
+     * directamente; correct() lo vuelve a exigir con la orden bloqueada).
+     */
+    protected function authorizeAccess(): void
+    {
+        parent::authorizeAccess();
+
+        abort_unless(\App\Filament\Resources\WorkOrders\WorkOrderPanelActions::canCorrect($this->getRecord()), 403);
+    }
+
     protected function mutateFormDataBeforeFill(array $data): array
     {
         return app(WorkOrderService::class)->currentData($this->getRecord()) + ['declare_report_authorization' => false];

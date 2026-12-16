@@ -23,6 +23,10 @@ class WorkOrderInfolist
                 TextEntry::make('mileage')->label('Kilometraje')->numeric(thousandsSeparator: '.')->placeholder('—'),
                 TextEntry::make('customer_name')->label('Cliente')->placeholder('—'),
                 TextEntry::make('customer_phone')->label('WhatsApp')->placeholder('Sin teléfono'),
+                TextEntry::make('status')->label('Estado de la orden')->badge()
+                    ->formatStateUsing(fn (string $state) => WorkOrder::STATUSES[$state] ?? $state)
+                    ->color(fn (string $state) => $state === WorkOrder::STATUS_OPEN ? 'warning' : 'success'),
+                TextEntry::make('finalized_at')->label('Finalizada')->dateTime('Y-m-d H:i')->placeholder('—'),
                 TextEntry::make('report_status')->label('Estado del informe')->badge()
                     ->formatStateUsing(fn (string $state) => WorkOrder::REPORT_STATUSES[$state] ?? $state),
                 TextEntry::make('report_authorization')->label('Autorización del informe')
@@ -64,14 +68,22 @@ class WorkOrderInfolist
                 ]),
             ]),
             Section::make('Envíos del informe')->columnSpanFull()->schema([
-                RepeatableEntry::make('reportDeliveries')->hiddenLabel()->columns(6)->placeholder('Sin intentos de envío.')->schema([
+                RepeatableEntry::make('reportDeliveries')->hiddenLabel()->columns(8)->placeholder('Sin intentos de envío.')->schema([
                     TextEntry::make('created_at')->label('Solicitado')->dateTime('Y-m-d H:i'),
+                    TextEntry::make('kind')->label('Tipo')
+                        ->formatStateUsing(fn (?string $state) => match ($state) {
+                            WorkOrderReportDelivery::KIND_RETRY => 'Reintento',
+                            WorkOrderReportDelivery::KIND_RESEND => 'Reenvío',
+                            default => 'Primer envío',
+                        }),
                     TextEntry::make('recipient_phone')->label('Destinatario'),
                     TextEntry::make('order_revision')->label('Versión de la orden'),
                     TextEntry::make('channel')->label('Canal')
                         ->formatStateUsing(fn (string $state) => $state === WorkOrderReportDelivery::CHANNEL_TEMPLATE ? 'Plantilla' : 'Texto'),
+                    TextEntry::make('attempted_at')->label('Intento')->dateTime('Y-m-d H:i')->placeholder('—'),
                     TextEntry::make('status')->label('Estado')->badge()
-                        ->color(fn (string $state) => $state === WorkOrderReportDelivery::FAILED ? 'danger' : 'success'),
+                        ->formatStateUsing(fn (string $state) => $state === WorkOrderReportDelivery::UNKNOWN ? 'resultado desconocido' : $state)
+                        ->color(fn (string $state) => \App\Filament\Resources\WorkOrders\WorkOrderPanelActions::deliveryColor($state)),
                     TextEntry::make('error')->label('Resultado')->placeholder('—'),
                 ]),
             ]),

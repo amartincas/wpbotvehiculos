@@ -150,8 +150,14 @@ class WhatsAppChatCenter extends Component
     {
         $statuses = [];
 
+        // delivery_status (base de datos) es la fuente de verdad: se relee en
+        // cada actualización (la lista solo se recarga si cambian los ids). La
+        // caché solo se usa cuando la columna aún no tiene estado.
+        $ids = collect($this->messages)->pluck('id')->all();
+        $persisted = $ids === [] ? collect() : WhatsAppMessage::whereIn('id', $ids)->whereNotNull('delivery_status')->pluck('delivery_status', 'id');
+
         foreach ($this->messages as $message) {
-            $status = WhatsAppStatusTracker::getStatusForMessage($message->id);
+            $status = $persisted[$message->id] ?? WhatsAppStatusTracker::getStatusForMessage($message->id);
             if ($status) {
                 $statuses[$message->id] = $status;
             }
@@ -264,7 +270,8 @@ class WhatsAppChatCenter extends Component
         $status = $this->messageStatuses[$message->id] ?? null;
 
         return match ($status) {
-            'pending'   => ['icon' => '⏱️', 'color' => '#6b7280'],
+            'pending', 'sending' => ['icon' => '⏱️', 'color' => '#6b7280'],
+            'unknown'   => ['icon' => '?', 'color' => '#d97706'],
             'sent'      => ['icon' => '✓', 'color' => '#6b7280'],
             'delivered' => ['icon' => '✓✓', 'color' => '#6b7280'],
             'read'      => ['icon' => '✓✓', 'color' => '#2563eb'],

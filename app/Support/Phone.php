@@ -34,6 +34,24 @@ final class Phone
         return self::normalize($phone);
     }
 
+    /**
+     * Identidad canónica del DESTINATARIO de informes y de los
+     * consentimientos de comunicaciones operativas (work_notifications):
+     * un móvil colombiano escrito sin indicativo (10 dígitos que empiezan
+     * por 3) recibe el 57; cualquier otro número queda solo normalizado.
+     *
+     * Se aplica ÚNICAMENTE al envío de informes y a esos consentimientos;
+     * no cambia contactFor() ni los contactos existentes. Así la revocación
+     * que llega por WhatsApp (siempre con indicativo) y el destinatario de un
+     * informe escrito sin él resuelven el mismo contacto.
+     */
+    public static function reportRecipient(?string $phone): string
+    {
+        $digits = self::normalize($phone);
+
+        return preg_match('/^3\d{9}$/', $digits) ? '57' . $digits : $digits;
+    }
+
     /** Número central de la plataforma (normalizado) o '' si no está configurado. */
     public static function platform(): string
     {

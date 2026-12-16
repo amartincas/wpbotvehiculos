@@ -115,10 +115,22 @@ class WhatsAppController extends Controller
             }
 
             WhatsAppStatusTracker::setStatusForWamid($wamid, $status);
-            // Informes de órdenes de trabajo: el resultado queda en su intento de envío.
-            \App\Services\Workshop\WorkOrderReportService::applyDeliveryStatus($wamid, $status, $statusEvent['errors'] ?? null);
+            // Informes de órdenes de trabajo: el resultado queda en su intento
+            // de envío. Correlación por WAMID y, si falta, por el dato firmado
+            // biz_opaque_callback_data (puede fijar el WAMID del mensaje local).
+            \App\Services\Workshop\WorkOrderReportService::applyDeliveryStatus(
+                $wamid,
+                $status,
+                $statusEvent['errors'] ?? null,
+                isset($statusEvent['biz_opaque_callback_data']) ? (string) $statusEvent['biz_opaque_callback_data'] : null,
+                isset($statusEvent['recipient_id']) ? (string) $statusEvent['recipient_id'] : null,
+            );
 
             $trackedMessage = WhatsAppMessage::where('wamid', $wamid)->first();
+
+            // Sin retrocesos: un estado atrasado o duplicado no cambia nada
+            // (ver App\Support\DeliveryStatus). Tener WAMID = Meta lo aceptó.
+            $next = $trackedMessage ? \App\Support\DeliveryStatus::next($trackedMessage->delivery_status, $status, true) : null;
 
             if ($status === 'failed' && !empty($statusEvent['errors'])) {
                 Log::warning('WhatsApp status event: message FAILED', [
@@ -127,7 +139,7 @@ class WhatsAppController extends Controller
                     'errors' => LogContext::metaErrors($statusEvent['errors']),
                 ]);
 
-                if ($trackedMessage && $trackedMessage->delivery_status !== 'failed') {
+                if ($next === 'failed') {
                     $trackedMessage->update([
                         'delivery_status' => 'failed',
                         'delivery_error' => json_encode($statusEvent['errors']),
@@ -141,7 +153,9 @@ class WhatsAppController extends Controller
                     'status' => $status,
                 ]);
 
-                $trackedMessage?->update(['delivery_status' => $status]);
+                if ($next !== null) {
+                    $trackedMessage->update(['delivery_status' => $next]);
+                }
             }
         }
     }
@@ -189,8 +203,9 @@ class WhatsAppController extends Controller
             }
         }
 
-        // Tipos procesados por el job: text, audio/voice, respuestas
-        // interactivas (botones/listas), botones de plantilla e imagen /
+        // Tipos procesados por el job: text, audio/voice, contactos
+        // compartidos, respuestas interactivas (botones/listas), botones de
+        // plantilla e imagen /
         // documento (solo como comprobante de pago de un taller en registro;
         // lo decide el job). Ubicación y otros tipos aún no tienen flujo: se
         // registran y no se procesan.
@@ -231,6 +246,8 @@ class WhatsAppController extends Controller
                 break;
 
             case 'contacts':
+                // Contacto(s) compartido(s): solo nombre y teléfonos; el job
+                // los ofrece como teléfono del cliente (WorkshopContactHandler).
                 $contacts = WorkshopContactHandler::sanitize($message['contacts'] ?? []);
                 break;
 

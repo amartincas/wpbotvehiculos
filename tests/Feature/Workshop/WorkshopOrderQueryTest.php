@@ -260,5 +260,6 @@ it('las instrucciones exigen consultar en cada pregunta, confirmar la placa sin 
         ->toContain('Nunca afirmes que no hay órdenes sin haber consultado')
         ->toContain('di qué placa (o filtro) buscaste y pide al mecánico que la confirme')
         ->toContain('No repitas como tuyos los mensajes que el sistema envía al pulsar botones')
-        ->toContain('Una orden ya registrada no se corrige por este medio');
+        ->toContain('Una orden FINALIZADA no admite cambios por este medio')
+        ->toContain('Nunca digas que los cambios quedaron guardados');
 });

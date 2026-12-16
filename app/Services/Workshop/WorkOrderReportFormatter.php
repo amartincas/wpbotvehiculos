@@ -80,6 +80,63 @@ class WorkOrderReportFormatter
         ));
     }
 
+    /**
+     * Instantánea del envío, armada UNA sola vez al solicitarlo:
+     * - body: cuerpo HTTP exacto para Meta, serializado aquí y nunca más
+     *   (el job lo envía byte a byte; el hash cubre estos bytes);
+     * - text: lo que lee el cliente; en plantilla es una REPRESENTACIÓN con
+     *   el cuerpo aprobado y los parámetros (Meta compone el texto final).
+     *
+     * @return array{body: string, sha256: string, text: string, message_type: string, template_name: ?string, template_language: ?string}
+     */
+    public function snapshot(WorkOrder $order, string $recipient, ?WhatsAppTemplate $template, string $callbackData): array
+    {
+        $payload = ['messaging_product' => 'whatsapp', 'recipient_type' => 'individual', 'to' => $recipient];
+
+        if ($template) {
+            $variables = $this->templateVariables($template, $order);
+            $definition = ['name' => $template->name, 'language' => ['code' => $template->language]];
+
+            // Un components vacío es un error de validación en Meta.
+            if ($variables !== []) {
+                $definition['components'] = [[
+                    'type' => 'body',
+                    'parameters' => array_map(fn ($value) => ['type' => 'text', 'text' => (string) $value], $variables),
+                ]];
+            }
+
+            $payload += ['type' => 'template', 'template' => $definition];
+            $text = $this->templateRepresentation($template, $variables, $order);
+        } else {
+            $text = $this->text($order);
+            $payload += ['type' => 'text', 'text' => ['body' => $text]];
+        }
+
+        $payload['biz_opaque_callback_data'] = $callbackData;
+        $body = json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
+
+        return [
+            'body' => $body,
+            'sha256' => hash('sha256', $body),
+            'text' => $text,
+            'message_type' => $template ? 'template' : 'text',
+            'template_name' => $template?->name,
+            'template_language' => $template?->language,
+        ];
+    }
+
+    /** Cuerpo aprobado con los parámetros ({{N}}); sin cuerpo registrado, el texto completo. */
+    private function templateRepresentation(WhatsAppTemplate $template, array $variables, WorkOrder $order): string
+    {
+        $body = (string) ($template->body_preview ?? '');
+
+        if ($body === '') {
+            return $this->text($order);
+        }
+
+        return preg_replace_callback('/\{\{(\d+)\}\}/', fn ($m) => $variables[(int) $m[1] - 1] ?? $m[0], $body);
+    }
+
     /** @return array<string, string> */
     public function fields(WorkOrder $order): array
     {
