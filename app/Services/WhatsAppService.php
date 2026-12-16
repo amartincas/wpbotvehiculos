@@ -199,6 +199,66 @@ class WhatsAppService
     }
 
     /**
+     * Sube un archivo del disco privado `local` a Meta y devuelve el id de
+     * medio para enviarlo (sin URL pública). null si falló.
+     */
+    public static function uploadMedia(string $path, string $mimeType): ?string
+    {
+        if (!self::ensureCredentials('uploadMedia')) {
+            return null;
+        }
+
+        try {
+            $disk = Storage::disk('local');
+
+            if (!$disk->exists($path)) {
+                Log::warning('WhatsApp media upload: archivo inexistente');
+
+                return null;
+            }
+
+            $contents = $disk->get($path);
+
+            [$response] = self::withCredentialFallback('uploadMedia', fn (WhatsAppCredentials $credentials) => Http::withToken($credentials->accessToken)
+                ->timeout(60)
+                ->attach('file', $contents, basename($path), ['Content-Type' => $mimeType])
+                ->post(self::graphUrl($credentials->phoneNumberId . '/media'), [
+                    'messaging_product' => 'whatsapp',
+                    'type' => $mimeType,
+                ]));
+
+            $id = $response->successful() ? $response->json('id') : null;
+
+            if (!is_string($id) || $id === '') {
+                Log::warning('WhatsApp media upload failed', [
+                    'status' => $response->status(),
+                    'meta_error' => LogContext::metaApiError($response->json()),
+                ]);
+
+                return null;
+            }
+
+            return $id;
+        } catch (\Exception $e) {
+            Log::error('WhatsApp media upload error', LogContext::exception($e));
+
+            return null;
+        }
+    }
+
+    /** Imagen ya subida a Meta (id de uploadMedia), con pie de foto opcional. */
+    public static function sendImage(string $to, string $mediaId, ?string $caption = null, ?int $messageId = null): bool
+    {
+        $image = ['id' => $mediaId];
+
+        if (filled($caption)) {
+            $image['caption'] = mb_strimwidth($caption, 0, self::MAX_INTERACTIVE_BODY, '…');
+        }
+
+        return self::send($to, ['type' => 'image', 'image' => $image], 'sendImage', $messageId);
+    }
+
+    /**
      * Envío común por el número central. Registra estado y WAMID del mensaje
      * local; los logs llevan solo metadatos.
      */

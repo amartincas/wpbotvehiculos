@@ -206,8 +206,8 @@ class WhatsAppController extends Controller
         // Tipos procesados por el job: text, audio/voice, contactos
         // compartidos, respuestas interactivas (botones/listas), botones de
         // plantilla e imagen /
-        // documento (solo como comprobante de pago de un taller en registro;
-        // lo decide el job). Ubicación y otros tipos aún no tienen flujo: se
+        // documento (comprobante de pago de un taller en registro o foto de
+        // una orden de trabajo del personal de un taller; lo decide el job). Ubicación y otros tipos aún no tienen flujo: se
         // registran y no se procesan.
         $body = null;
         $mediaId = null;
@@ -228,9 +228,11 @@ class WhatsAppController extends Controller
 
             case 'image':
             case 'document':
-                // El pie de foto no se usa: el archivo solo se trata como comprobante.
+                // El pie de foto se conserva: en las fotos de órdenes indica la
+                // placa (lo lee el backend, no la IA). Los comprobantes no lo usan.
                 $mediaId = $message[$type]['id'] ?? null;
                 $mimeType = $message[$type]['mime_type'] ?? null;
+                $body = isset($message[$type]['caption']) ? mb_substr((string) $message[$type]['caption'], 0, 1024) : null;
                 break;
 
             case 'interactive':

@@ -63,6 +63,16 @@ return [
         'message_retry_minutes' => (int) env('WHATSAPP_MESSAGE_RETRY_MINUTES', 30),
     ],
 
+    // Fotografías de órdenes de trabajo recibidas por WhatsApp.
+    'workshop_photos' => [
+        // Tamaño máximo por foto (bytes, tamaño real del archivo descargado).
+        'max_bytes' => (int) env('WORKSHOP_PHOTO_MAX_BYTES', 10 * 1024 * 1024),
+        // Días que una foto puede quedar pendiente antes de vencer y borrarse.
+        'pending_days' => (int) env('WORKSHOP_PHOTO_PENDING_DAYS', 7),
+        // Minutos entre fotos seguidas del mismo gestor para tratarlas como un solo envío.
+        'batch_minutes' => (int) env('WORKSHOP_PHOTO_BATCH_MINUTES', 3),
+    ],
+
     'slack' => [
         'notifications' => [
             'bot_user_oauth_token' => env('SLACK_BOT_USER_OAUTH_TOKEN'),

@@ -162,7 +162,7 @@ it('no encola tipos sin flujo propio (ubicación) ni responde', function (array 
     'ubicación' => [['type' => 'location', 'location' => ['latitude' => 4.6, 'longitude' => -74.08]]],
 ]);
 
-it('imagen y documento se encolan con su media y MIME (el job decide si es un comprobante); el pie de foto no se usa', function (array $message, string $mime) {
+it('imagen y documento se encolan con su media, MIME y pie de foto (el job decide si es comprobante o foto de una orden)', function (array $message, string $mime, ?string $caption) {
     postMetaWebhook(metaPayload(metaChange(TEST_CENTRAL_PNID, [[
         'from' => '573001112233',
         'id' => 'wamid.tipo.' . $message['type'],
@@ -175,11 +175,11 @@ it('imagen y documento se encolan con su media y MIME (el job decide si es un co
     expect($job->messageType)->toBe($message['type'])
         ->and($job->mediaId)->toBe($message[$message['type']]['id'])
         ->and($job->mimeType)->toBe($mime)
-        ->and($job->messageBody)->toBeNull();
+        ->and($job->messageBody)->toBe($caption);
     Http::assertNothingSent();
 })->with([
-    'imagen' => [['type' => 'image', 'image' => ['id' => 'media-1', 'mime_type' => 'image/jpeg', 'caption' => 'comprobante']], 'image/jpeg'],
-    'documento' => [['type' => 'document', 'document' => ['id' => 'media-2', 'mime_type' => 'application/pdf']], 'application/pdf'],
+    'imagen' => [['type' => 'image', 'image' => ['id' => 'media-1', 'mime_type' => 'image/jpeg', 'caption' => 'comprobante']], 'image/jpeg', 'comprobante'],
+    'documento' => [['type' => 'document', 'document' => ['id' => 'media-2', 'mime_type' => 'application/pdf']], 'application/pdf', null],
 ]);
 
 it('cualquier mensaje entrante abre la ventana de 24 h del teléfono (también de un encargado)', function () {

@@ -102,6 +102,42 @@ try {
 
             return ['code' => $result->alreadyFinalized ? 'already_finalized' : 'finalized', 'revision' => $result->order->revision];
         })(),
+        'photo_attach' => (function () use ($args) {
+            $manager = StoreManager::with('store')->findOrFail($args['manager_id']);
+
+            try {
+                $result = app(\App\Services\Workshop\WorkOrderPhotoService::class)->attach((int) $args['photo_id'], (int) $args['order_id'], $args['scope'] ?? 'b', $manager);
+            } catch (\App\Services\Workshop\WorkOrderException $e) {
+                return ['code' => $e->errorCode];
+            }
+
+            return ['code' => 'attached', 'photos' => $result['photos']->pluck('id')->all(), 'order_id' => $result['order']->id];
+        })(),
+        'photo_detach' => (function () use ($args) {
+            $manager = StoreManager::with('store')->findOrFail($args['manager_id']);
+
+            try {
+                app(\App\Services\Workshop\WorkOrderPhotoService::class)->detach((int) $args['photo_id'], (int) $args['order_id'], $manager);
+            } catch (\App\Services\Workshop\WorkOrderException $e) {
+                return ['code' => $e->errorCode];
+            }
+
+            return ['code' => 'detached'];
+        })(),
+        'photo_prune' => (function () {
+            return ['code' => 'pruned', 'expired' => app(\App\Services\Workshop\WorkOrderPhotoService::class)->pruneExpired()];
+        })(),
+        'photo_receive' => (function () use ($args) {
+            $manager = StoreManager::with('store')->findOrFail($args['manager_id']);
+
+            try {
+                $photo = app(\App\Services\Workshop\WorkOrderPhotoService::class)->receive($manager->store, $manager, $manager->phone, $args['wamid'], 'mid1', $args['caption'] ?? null, 'image/png', 68, 'work_order_photos/x.png')['photo'];
+            } catch (\Illuminate\Database\UniqueConstraintViolationException) {
+                return ['code' => 'duplicate'];
+            }
+
+            return ['code' => 'stored', 'photo_id' => $photo->id];
+        })(),
         'migrate' => (function () {
             $code = \Illuminate\Support\Facades\Artisan::call('migrate', ['--force' => true]);
 

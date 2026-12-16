@@ -17,6 +17,8 @@ use App\Services\Billing\PaymentReceiptIntake;
 use App\Services\Registration\RegistrationButtonHandler;
 use App\Services\Workshop\WorkshopButtonHandler;
 use App\Services\Workshop\WorkshopContactHandler;
+use App\Services\Workshop\WorkOrderPhotoHandler;
+use App\Services\Workshop\WorkOrderPhotoIntake;
 use App\Support\LogContext;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
@@ -27,6 +29,7 @@ use Illuminate\Queue\SerializesModels;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Str;
 
 /**
  * Atiende un mensaje entrante al número central:
@@ -187,6 +190,15 @@ class ProcessWhatsAppMessage implements ShouldQueue
                 return;
             }
 
+            // Fotografías de órdenes (asociar, retirar, ver, elegir vehículo):
+            // sin IA. El handler re-autoriza al gestor y el servicio vuelve a
+            // validar taller, orden, placa y estado con bloqueo.
+            if (WorkOrderPhotoHandler::handles($this->replyId)) {
+                app(WorkOrderPhotoHandler::class)->handle($this->from, $this->replyId, $this->phoneId);
+
+                return;
+            }
+
             // Botones del registro de talleres: acción explícita, sin IA,
             // sobre el borrador de la sesión del remitente.
             if (RegistrationButtonHandler::handles($this->replyId)) {
@@ -195,13 +207,28 @@ class ProcessWhatsAppMessage implements ShouldQueue
                 return;
             }
 
-            // Imagen o documento: solo se atiende como comprobante de pago de
-            // un taller en registro, sin IA (PaymentReceiptIntake decide a qué
-            // taller pertenece según el remitente). Otros casos se ignoran.
+            // Imagen o documento, sin IA:
+            // - remitente sin talleres operables: comprobante de pago de un
+            //   taller en registro, exactamente como antes (PaymentReceiptIntake
+            //   decide a qué taller pertenece; otros casos se ignoran);
+            // - personal de un taller que además tiene un taller en registro:
+            //   se pregunta con botones si es comprobante o foto de vehículo;
+            // - personal de un taller: foto de una orden. Sigue la resolución
+            //   de contexto normal y process() la recibe en el taller del contexto.
             if (PaymentReceiptIntake::handles($this->messageType)) {
-                app(PaymentReceiptIntake::class)->handle($this->from, $this->messageType, $this->mediaId, $this->mimeType, $this->phoneId);
+                $photos = app(WorkOrderPhotoIntake::class);
 
-                return;
+                if (!$photos->claims($this->from)) {
+                    app(PaymentReceiptIntake::class)->handle($this->from, $this->messageType, $this->mediaId, $this->mimeType, $this->phoneId);
+
+                    return;
+                }
+
+                if ($photos->mayBeReceipt($this->from)) {
+                    $photos->askKind($this->from, $this->messageType, $this->mediaId, $this->mimeType, $this->phoneId, $this->messageBody);
+
+                    return;
+                }
             }
 
             $inbound = new InboundMessage($this->messageBody, $this->messageType, $this->mediaId, $this->phoneId, $this->replyId);
@@ -285,6 +312,18 @@ class ProcessWhatsAppMessage implements ShouldQueue
         $conversation = Conversation::forContext($context, $this->from);
         $conversation->update(['last_session_at' => now()]);
 
+        // Imagen o documento (solo llega aquí del personal de un taller): foto
+        // de una orden, sin IA, aunque haya intervención humana. El pie de
+        // foto se guarda con la foto; nunca se envía a la IA.
+        if (PaymentReceiptIntake::handles($message->type)) {
+            app(WorkOrderPhotoHandler::class)->receiveInContext(
+                $context, $this->from, (string) $message->type, $message->mediaId,
+                $message->wamid === $this->phoneId ? $this->mimeType : null, $message->wamid, $message->body,
+            );
+
+            return;
+        }
+
         // Intervención humana: se registra el mensaje, la IA no responde.
         if (!$conversation->bot_active) {
             Log::warning('BOT_DISABLED: Skipping AI response', ['context' => $context->key(), 'message_id' => $message->wamid]);
@@ -323,6 +362,12 @@ class ProcessWhatsAppMessage implements ShouldQueue
             return;
         }
 
+        // «fotos pendientes» / «fotos orden 12»: atajos deterministas (sin IA)
+        // que los mensajes de fotos indican al mecánico.
+        if ($context->isWorkshop() && $this->answerPhotoCommand($context, $body)) {
+            return;
+        }
+
         try {
             $reply = $agent->reply($context, $this->from, $history, $body, $message->wamid);
         } catch (AIProviderException $e) {
@@ -353,6 +398,49 @@ class ProcessWhatsAppMessage implements ShouldQueue
         }
 
         $this->reply($context, $reply->text !== '' ? $reply->text : '¿Me repites, por favor? No logré procesar tu mensaje.');
+    }
+
+    /**
+     * Atajos de fotos escritos por el personal del taller: «fotos pendientes»
+     * y «fotos orden N» (con o sin «ver», «de la», «#»). Cualquier otro texto
+     * sigue a la IA.
+     */
+    private function answerPhotoCommand(ConversationContext $context, string $body): bool
+    {
+        $text = Str::of($body)->ascii()->lower()->replaceMatches('/[^a-z0-9# ]+/', ' ')->squish()->value();
+
+        $pending = preg_match('/^(ver )?(las )?fotos pendientes$/', $text) === 1;
+        $order = preg_match('/^(ver )?(las )?fotos (de )?(la )?orden #? ?(\d+)$/', $text, $m) === 1 ? (int) $m[5] : null;
+
+        if (!$pending && !$order) {
+            return false;
+        }
+
+        $manager = \App\Models\StoreManager::with('store')
+            ->where('store_id', $context->storeId)
+            ->where('phone', \App\Support\Phone::normalize($this->from))
+            ->where('is_active', true)
+            ->first();
+
+        if (!$manager) {
+            return false;
+        }
+
+        $handler = app(WorkOrderPhotoHandler::class);
+
+        if ($pending) {
+            $handler->sendPendingList($manager, $this->from);
+
+            return true;
+        }
+
+        try {
+            $handler->offerOrderPhotos($manager, $order, null, $this->from);
+        } catch (\App\Services\Workshop\WorkOrderException $e) {
+            $this->reply($context, $e->errorCode === 'not_found' ? "No encontré la orden #{$order} en este taller." : $e->getMessage());
+        }
+
+        return true;
     }
 
     /** Envía la respuesta (con espacios normalizados) y la guarda en el historial del contexto. */

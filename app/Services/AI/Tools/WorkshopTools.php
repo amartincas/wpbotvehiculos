@@ -45,6 +45,8 @@ class WorkshopTools implements AgentTools
     public const FIND_WORK_ORDERS = 'find_work_orders';
     public const FINALIZE_WORK_ORDER = 'finalize_work_order';
     public const PROPOSE_CHANGES = 'propose_work_order_changes';
+    public const SHOW_PENDING_PHOTOS = 'show_pending_photos';
+    public const SHOW_ORDER_PHOTOS = 'show_work_order_photos';
 
     private readonly WorkOrderActor $actor;
 
@@ -172,6 +174,17 @@ class WorkshopTools implements AgentTools
                 ],
                 'required' => ['changes'],
             ]),
+            ToolResult::fn(self::SHOW_PENDING_PHOTOS, 'Envía al mecánico la lista de fotos PENDIENTES del taller (recibidas y aún sin asociar a una orden) para que elija una, la vea y la asocie con botones. No asocia nada: las asocia el mecánico con los botones del sistema.', [
+                'type' => 'object',
+                'properties' => new \stdClass,
+            ]),
+            ToolResult::fn(self::SHOW_ORDER_PHOTOS, 'Reenvía al mecánico las fotos asociadas a una orden (y, si la orden está abierta, la opción de retirar alguna). Si indica una placa con varias órdenes con fotos, el sistema envía la lista para que elija: nunca elijas tú.', [
+                'type' => 'object',
+                'properties' => [
+                    'order_id' => ['type' => 'integer', 'description' => 'Número de orden, si el mecánico lo dijo.'],
+                    'plate' => ['type' => 'string', 'description' => 'Placa, si no dijo el número de orden.'],
+                ],
+            ]),
             ToolResult::fn(self::FIND_WORK_ORDERS, 'Consulta órdenes registradas por ESTE taller (más recientes primero por fecha de servicio). Los filtros son opcionales y se aplican todos juntos. Devuelve una página de órdenes y, calculado sobre TODAS las coincidencias: count, total_sum (suma de los costos conocidos), total_is_partial, orders_without_cost, orders_with_partial_cost, has_more y next_offset; con placa, también last_mileage. Para contar o sumar usa count y total_sum, nunca sumes tú. total_sum null significa que no hay costos registrados, NO que el total sea $0. Si total_is_partial es true, el total NO es la facturación completa: dilo. Si has_more es true hay más órdenes: pide la siguiente página con offset=next_offset. last_mileage es el último kilometraje de todo el historial del vehículo en este taller, sin importar los demás filtros. «Atendidas» = date_basis service_date; «registradas» = created_at.', [
                 'type' => 'object',
                 'properties' => [
@@ -210,6 +223,12 @@ class WorkshopTools implements AgentTools
 - Ante CUALQUIER pregunta sobre órdenes, trabajos, historial, kilometraje o totales, llama find_work_orders en ESTE turno, aunque en la conversación ya haya una respuesta anterior: los datos cambian y la placa puede ser otra. Nunca afirmes que no hay órdenes sin haber consultado.
 - Si la consulta no encuentra órdenes, di qué placa (o filtro) buscaste y pide al mecánico que la confirme: una placa dictada por audio puede transcribirse mal.
 - No repitas como tuyos los mensajes que el sistema envía al pulsar botones (p. ej. «Esa propuesta ya fue aprobada, cancelada o venció»). Una orden FINALIZADA no admite cambios por este medio (solo su teléfono o nombre de cliente con set_work_order_customer): si lo piden, explícalo.
+
+### FOTOGRAFÍAS
+- Las fotos las recibe el SISTEMA cuando el mecánico las envía (sin ti): las guarda como pendientes y le envía botones para asociarlas a una orden ABIERTA del mismo vehículo. Tú nunca asocias, retiras ni eliges la orden de una foto, y nunca pidas confirmación de algo que no puedas hacer con una herramienta o un botón del sistema.
+- Para agregar fotos a una orden abierta: que las envíe como imagen con la placa en el texto de la foto. Son opcionales: nunca impiden abrir, cambiar ni finalizar una orden, y no se envían al cliente ni van en el informe.
+- Si pide ver o asociar fotos pendientes, usa show_pending_photos. Si pide ver (o retirar) las fotos de una orden, usa show_work_order_photos. También puede escribir «fotos pendientes» o «fotos orden 12».
+- Una orden finalizada no admite fotos nuevas ni retirar las que tiene.
 
 ### CAMBIOS A ÓRDENES ABIERTAS
 - Si el mecánico pide agregar, editar o eliminar trabajos, o cambiar kilometraje, observaciones o próximo mantenimiento de una orden YA ABIERTA («agrégale…», «a la orden #12…», «quita…», «el costo era…»), usa propose_work_order_changes. Si no está claro si es una orden nueva o un cambio a una abierta, pregúntale.
@@ -355,6 +374,13 @@ TXT;
                 self::FIND_WORK_ORDERS => $this->find($args),
                 self::FINALIZE_WORK_ORDER => $this->finalize($args),
                 self::PROPOSE_CHANGES => $this->proposeChanges($args),
+                self::SHOW_PENDING_PHOTOS => ToolResult::ok(app(\App\Services\Workshop\WorkOrderPhotoHandler::class)->sendPendingList($this->manager, $this->manager->phone)),
+                self::SHOW_ORDER_PHOTOS => ToolResult::ok(app(\App\Services\Workshop\WorkOrderPhotoHandler::class)->offerOrderPhotos(
+                    $this->manager,
+                    filled($args['order_id'] ?? null) ? (int) $args['order_id'] : null,
+                    isset($args['plate']) ? (string) $args['plate'] : null,
+                    $this->manager->phone,
+                )),
                 default => ToolResult::error('unknown_tool', "Tool desconocida: {$name}"),
             };
         } catch (WorkOrderException $e) {

@@ -6,3 +6,7 @@ use Illuminate\Support\Facades\Artisan;
 Artisan::command('inspire', function () {
     $this->comment(Inspiring::quote());
 })->purpose('Display an inspiring quote');
+
+Artisan::command('workshop:prune-photos', function (\App\Services\Workshop\WorkOrderPhotoService $photos) {
+    $this->info('Fotos pendientes vencidas: ' . $photos->pruneExpired());
+})->purpose('Vence las fotos de órdenes pendientes más antiguas que el plazo y borra sus archivos');
