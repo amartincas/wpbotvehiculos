@@ -16,6 +16,7 @@ use App\Services\WhatsAppService;
 use App\Services\Billing\PaymentReceiptIntake;
 use App\Services\Registration\RegistrationButtonHandler;
 use App\Services\Workshop\WorkshopButtonHandler;
+use App\Services\Workshop\WorkshopContactHandler;
 use App\Support\LogContext;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
@@ -52,6 +53,8 @@ class ProcessWhatsAppMessage implements ShouldQueue
 
     public const FALLBACK_REPLY = 'Lo siento, estoy experimentando dificultades técnicas. Por favor escríbeme de nuevo en unos minutos.';
 
+    public array $contacts = [];
+
     public function __construct(
         public string $from,
         public ?string $messageBody,
@@ -60,7 +63,10 @@ class ProcessWhatsAppMessage implements ShouldQueue
         public ?string $mediaId = null,
         public ?string $replyId = null,
         public ?string $mimeType = null,
-    ) {}
+        array $contacts = [],
+    ) {
+        $this->contacts = $contacts;
+    }
 
     /**
      * Un mensaje a la vez por teléfono (todos sus contextos): dos mensajes
@@ -142,6 +148,12 @@ class ProcessWhatsAppMessage implements ShouldQueue
                 return;
             }
 
+            if (WorkshopContactHandler::handles($this->replyId)) {
+                app(WorkshopContactHandler::class)->handle($this->from, $this->replyId, $this->phoneId, $this->messageBody);
+
+                return;
+            }
+
             // Botones del registro de talleres: acción explícita, sin IA,
             // sobre el borrador de la sesión del remitente.
             if (RegistrationButtonHandler::handles($this->replyId)) {
@@ -171,6 +183,18 @@ class ProcessWhatsAppMessage implements ShouldQueue
                 ]);
 
                 ContextMenu::send($this->from, $resolution->options, $resolution->status === ContextResolution::INVALID_SELECTION);
+
+                return;
+            }
+
+            if ($this->messageType === 'contacts' && $resolution->status !== ContextResolution::SELECTED) {
+                foreach ($resolution->pending as $earlier) {
+                    $this->process($context, $agent, $earlier, respond: false);
+                }
+
+                $context->isWorkshop()
+                    ? app(WorkshopContactHandler::class)->receive($this->from, $context, $this->contacts, $this->phoneId)
+                    : Log::info('CONTACT_SHARE_IGNORED', ['message_id' => $this->phoneId, 'context' => $context->key()]);
 
                 return;
             }

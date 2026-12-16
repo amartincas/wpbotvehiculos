@@ -14,6 +14,7 @@ use App\Services\Admin\StoreAdminService;
 use App\Services\Notifications\SuperAdminNotifier;
 use App\Services\WhatsAppService;
 use App\Services\WhatsAppStatusTracker;
+use App\Services\Workshop\WorkshopContactHandler;
 use App\Support\LogContext;
 use App\Support\Phone;
 use Illuminate\Http\Request;
@@ -197,6 +198,7 @@ class WhatsAppController extends Controller
         $mediaId = null;
         $replyId = null;
         $mimeType = null;
+        $contacts = [];
 
         switch ($type) {
             case 'text':
@@ -228,6 +230,10 @@ class WhatsAppController extends Controller
                 $body = $message['button']['text'] ?? null;
                 break;
 
+            case 'contacts':
+                $contacts = WorkshopContactHandler::sanitize($message['contacts'] ?? []);
+                break;
+
             case 'location':
                 Log::info('LOCATION_RECEIVED: ubicación recibida (sin flujo asociado)', [
                     'message_id'      => $phoneId,
@@ -241,11 +247,11 @@ class WhatsAppController extends Controller
                 return;
         }
 
-        if (blank($body) && !$mediaId && !$replyId) {
+        if (blank($body) && !$mediaId && !$replyId && $contacts === []) {
             return;
         }
 
-        ProcessWhatsAppMessage::dispatch($fromPhone, $body, $phoneId, $type, $mediaId, $replyId, $mimeType);
+        ProcessWhatsAppMessage::dispatch($fromPhone, $body, $phoneId, $type, $mediaId, $replyId, $mimeType, $contacts);
 
         Log::info('WhatsApp message queued for processing', ['message_id' => $phoneId, 'type' => $type]);
     }
