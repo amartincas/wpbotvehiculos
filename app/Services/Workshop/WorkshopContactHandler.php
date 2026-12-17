@@ -4,6 +4,7 @@ namespace App\Services\Workshop;
 
 use App\Models\StoreManager;
 use App\Models\WhatsAppMessage;
+use App\Models\WorkOrder;
 use App\Models\WorkOrderDraft;
 use App\Services\Conversations\ConversationContext;
 use App\Services\Identity\IdentityService;
@@ -19,9 +20,11 @@ use Illuminate\Support\Facades\Log;
  * 1. El backend extrae los teléfonos válidos de la tarjeta y la guarda en
  *    caché ligada al remitente y al taller (TTL_MINUTES).
  * 2. Con varios teléfonos, el mecánico elige uno; con uno solo se ofrece.
- * 3. El mecánico elige a qué orden asignarlo: la propuesta EN FOCO (si puede
- *    recibir el teléfono) o una de las órdenes registradas recientes del
- *    taller. Si ya tenía otro teléfono, se pide confirmación.
+ * 3. El mecánico elige el destino (sendTargets): la propuesta EN FOCO (si
+ *    puede recibir el teléfono) o, si no hay, órdenes ABIERTAS (la que está
+ *    trabajando o las del taller agrupadas por placa). Nunca se mezclan ni
+ *    se ofrecen órdenes finalizadas. Si ya tenía otro teléfono, se pide
+ *    confirmación.
  * 4. Se aplica con las operaciones existentes: WorkOrderDraftService::revise
  *    (foco, versión, validaciones) o WorkOrderService::updateCustomer (que
  *    anula la autorización del informe si cambia el teléfono).
@@ -213,35 +216,67 @@ class WorkshopContactHandler
         }
     }
 
-    /** Propuesta en foco (si puede recibir el teléfono) y órdenes registradas recientes del taller. */
+    /**
+     * Destinos válidos para el contacto, a partir del foco (H-06), sin
+     * mezclar propuestas con órdenes de otras placas o estados:
+     * 1. propuesta EN FOCO que puede recibir el teléfono → solo esa;
+     * 2. si no, la orden ABIERTA en la que este gestor operó recientemente
+     *    (la abrió o la cambió en los últimos TTL_MINUTES), si es una sola → solo esa;
+     * 3. si no, las órdenes ABIERTAS del taller, agrupadas por placa.
+     * Nunca órdenes finalizadas: su teléfono se agrega por mensaje
+     * («el teléfono de la orden #N es …»).
+     */
     private function sendTargets(ConversationContext $context, StoreManager $manager, string $token, int $index, array $option): void
     {
         $actor = WorkOrderActor::whatsapp($manager);
         $rows = [];
+        $orderRow = fn (WorkOrder $order) => [self::PREFIX . "t:{$token}:{$index}:o{$order->id}:{$order->revision}"
+            => "Orden #{$order->id} · {$order->vehicle->plate} · abierta · " . ($order->customer_phone ? "tel {$order->customer_phone}" : 'sin teléfono')];
 
         $focus = $this->drafts->focusFor($actor);
-        if ($focus && $this->acceptsPhone($focus, $manager)) {
-            $rows[self::PREFIX . "t:{$token}:{$index}:d{$focus->id}:{$focus->version}"] = "Propuesta #{$focus->id} · " . ($focus->data['plate'] ?? 'sin placa')
-                . ' · ' . ($focus->status === WorkOrderDraft::CORRECTING ? 'en corrección' : 'faltan datos');
-        }
 
-        foreach ($this->queries->orders($manager->store)->limit(self::MAX_ORDERS)->get() as $order) {
-            $rows[self::PREFIX . "t:{$token}:{$index}:o{$order->id}:{$order->revision}"] = "Orden #{$order->id} · {$order->vehicle->plate} · "
-                . ($order->customer_phone ? "tel {$order->customer_phone}" : 'sin teléfono');
+        if ($focus && $this->acceptsPhone($focus, $manager)) {
+            $rows[self::PREFIX . "t:{$token}:{$index}:d{$focus->id}:{$focus->version}"] = $this->drafts->proposalLabel($focus) . ' · ' . ($focus->data['plate'] ?? 'sin placa')
+                . ' · ' . match ($focus->status) {
+                    WorkOrderDraft::CORRECTING => 'en corrección',
+                    WorkOrderDraft::PROPOSED => 'vista previa enviada',
+                    default => 'faltan datos',
+                };
+            $question = '¿Lo asigno a la propuesta en curso? (aún no es una orden)';
+            $label = 'Elegir propuesta';
+        } else {
+            $label = 'Elegir orden';
+            $open = $this->queries->orders($manager->store)->open()->reorder()->orderByDesc('updated_at')->orderByDesc('id')->get();
+            $recent = $open->filter(fn (WorkOrder $o) => $o->created_by_store_manager_id === $manager->id && $o->updated_at >= now()->subMinutes(self::TTL_MINUTES))->values();
+            $targets = $recent->count() === 1
+                ? $recent
+                : $open->sortBy(fn (WorkOrder $o) => [$o->vehicle->plate, $o->id])->values()->take(self::MAX_ORDERS);
+
+            foreach ($targets as $order) {
+                $rows += $orderRow($order);
+            }
+
+            $plates = $targets->map(fn (WorkOrder $o) => $o->vehicle->plate)->unique();
+            $question = match (true) {
+                $recent->count() === 1 => "¿Lo asigno a la Orden #{$targets->first()->id} ({$targets->first()->vehicle->plate}), en la que estás trabajando?",
+                $plates->count() > 1 => "Hay órdenes abiertas de {$plates->count()} placas (" . $plates->implode(', ') . '): elige la orden.'
+                    . ($open->count() > $targets->count() ? " Se muestran {$targets->count()} de {$open->count()}." : ''),
+                default => '¿A qué orden abierta lo asigno?',
+            };
         }
 
         if ($rows === []) {
             Cache::forget($this->key($token));
-            $this->reply($context, $manager->phone, 'No hay una propuesta esperando datos ni órdenes registradas a las que asignar el contacto. '
-                . 'Si es para una propuesta pendiente, pulsa «Corregir» en ella y vuelve a compartir el contacto.');
+            $this->reply($context, $manager->phone, 'No hay una propuesta esperando datos ni órdenes abiertas a las que asignar el contacto. '
+                . 'Si es para una propuesta pendiente, pulsa «Corregir» en ella y vuelve a compartir el contacto; para una orden finalizada, escríbeme «el teléfono de la orden #N es …».');
 
             return;
         }
 
-        $body = "Cliente: {$this->describe($option)}\n¿A qué orden lo asigno? Solo se cambia el teléfono"
-            . ($option['name'] ? ' y el nombre del cliente' : ' del cliente') . '. Para una propuesta pendiente que no aparece, pulsa «Corregir» en ella y comparte el contacto de nuevo.';
+        $body = "Cliente: {$this->describe($option)}\n{$question} Solo se cambia el teléfono del cliente"
+            . ($option['name'] ? ' y, si no tiene uno, su nombre' : '') . '.';
         $message = $this->save($context, $manager->phone, 'assistant', $body);
-        WhatsAppService::sendList($manager->phone, $body, 'Elegir orden', $rows + [self::PREFIX . "x:{$token}" => 'Cancelar'], $message->id);
+        WhatsAppService::sendList($manager->phone, $body, $label, $rows + [self::PREFIX . "x:{$token}" => 'Cancelar'], $message->id);
     }
 
     /** @throws WorkOrderException */
@@ -266,7 +301,11 @@ class WorkshopContactHandler
             $proposal = $this->drafts->revise($draft, $button['version'], $actor, $changes);
             Cache::forget($this->key($button['token']));
 
-            $this->reply($context, $manager->phone, "Cliente {$this->describe($option)} asignado a la propuesta #{$proposal->draft->id}. Revisa la nueva vista previa: la orden se registra solo al pulsar «Aprobar».");
+            // El texto nombra el botón real de la vista previa («Abrir orden» o «Abrir otra»).
+            $fresh = $proposal->draft->fresh();
+            $this->reply($context, $manager->phone, "Cliente {$this->describe(['name' => $fresh->data['customer_name'] ?? null, 'phone' => $option['phone']])} asignado a la propuesta #{$fresh->id}. " . ($fresh->status === \App\Models\WorkOrderDraft::COLLECTING
+                ? 'A la propuesta todavía le faltan datos: revisa el mensaje siguiente.'
+                : 'Revisa la nueva vista previa: la orden se abre solo al pulsar «' . array_values($this->drafts->buttons($fresh))[0] . '».'));
 
             if (!$this->drafts->sendPreview($proposal->draft->fresh(), $manager->phone)) {
                 $this->reply($context, $manager->phone, \App\Services\AI\Tools\WorkshopTools::PREVIEW_FAILED_NOTICE);
@@ -299,7 +338,7 @@ class WorkshopContactHandler
         }
 
         $authorized = $this->reports->isAuthorized($updated);
-        $this->reply($context, $manager->phone, "Cliente de la orden #{$updated->id} actualizado: {$this->describe($option)}. El informe NO se envió."
+        $this->reply($context, $manager->phone, "Cliente de la orden #{$updated->id} actualizado: {$this->describe(['name' => $updated->customer_name, 'phone' => $option['phone']])}. El informe NO se envió."
             . ($authorized ? '' : ' Confirma por separado si el cliente autorizó recibirlo.'));
 
         if (!$authorized) {
@@ -319,16 +358,22 @@ class WorkshopContactHandler
         ], $message->id);
     }
 
-    /** El nombre del contacto solo completa un nombre vacío, o acompaña un reemplazo confirmado. */
+    /**
+     * Nombre y teléfono son datos del mismo contacto. El nombre de la
+     * tarjeta (inferido) solo completa un nombre vacío: un nombre ya
+     * registrado para ese teléfono (dado por el mecánico) tiene prioridad.
+     * Solo lo reemplaza junto con el teléfono, cuando el mecánico confirma
+     * «Reemplazar» (el nombre anterior era del contacto anterior).
+     */
     private function nameChange(?string $currentName, array $option, bool $confirmed): array
     {
         return filled($option['name']) && (blank($currentName) || $confirmed) ? ['customer_name' => $option['name']] : [];
     }
 
-    /** En corrección siempre; con datos pendientes, solo si lo pedido incluye el teléfono. */
+    /** En corrección o con vista previa (en foco) siempre; con datos pendientes, solo si lo pedido incluye el teléfono. */
     private function acceptsPhone(WorkOrderDraft $draft, StoreManager $manager): bool
     {
-        return $draft->status === WorkOrderDraft::CORRECTING
+        return in_array($draft->status, [WorkOrderDraft::CORRECTING, WorkOrderDraft::PROPOSED], true)
             || in_array('customer_phone', $this->drafts->requestedFields($draft, $manager->store), true);
     }
 

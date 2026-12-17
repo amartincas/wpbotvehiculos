@@ -26,14 +26,15 @@ use App\Services\Workshop\WorkshopQueryService;
  * nuevo nunca modifica un borrador existente: crea una propuesta nueva,
  * aunque haya otras pendientes (también de la misma placa). Solo
  * update_work_order_draft cambia un borrador, y solo el que está en foco
- * (datos pedidos o «Corregir»; ver WorkOrderDraftService::focusFor).
+ * (datos pedidos, «Corregir» o la única propuesta con vista previa; ver
+ * WorkOrderDraftService::focusFor).
  *
  * Cambios a una orden ABIERTA: propose_work_order_changes solo prepara la
  * propuesta (WorkOrderAmendmentService); el backend resuelve la orden (lista
  * si hay varias abiertas de la placa), envía la vista previa completa y
  * guarda únicamente cuando el mecánico pulsa «Guardar cambios».
  */
-class WorkshopTools implements AgentTools
+class WorkshopTools implements AgentTools, DeliversOwnReply
 {
     public const PROPOSE_WORK_ORDER = 'propose_work_order';
     public const UPDATE_DRAFT = 'update_work_order_draft';
@@ -47,6 +48,7 @@ class WorkshopTools implements AgentTools
     public const PROPOSE_CHANGES = 'propose_work_order_changes';
     public const SHOW_PENDING_PHOTOS = 'show_pending_photos';
     public const SHOW_ORDER_PHOTOS = 'show_work_order_photos';
+    public const ASSOCIATE_PENDING_PHOTOS = 'associate_pending_photos';
 
     private readonly WorkOrderActor $actor;
 
@@ -61,6 +63,13 @@ class WorkshopTools implements AgentTools
 
     /** Versiones ya entregadas en esta respuesta ("id:versión"): sin duplicados. */
     private array $previewed = [];
+
+    /**
+     * En ESTA respuesta el sistema ya entregó al mecánico el mensaje que
+     * responde a la acción (vista previa, botones, lista o fotos): el texto
+     * de la IA no se envía (DeliversOwnReply), para no duplicar respuestas.
+     */
+    private bool $ownReply = false;
 
     public function __construct(
         private readonly StoreManager $manager,
@@ -107,7 +116,7 @@ class WorkshopTools implements AgentTools
                 ],
                 'required' => ['vehicle_count'],
             ]),
-            ToolResult::fn(self::UPDATE_DRAFT, 'Cambia la propuesta EN FOCO (draft_id y version vigentes, ver PROPUESTAS PENDIENTES). Solo funciona si el sistema le pidió datos faltantes o si el mecánico pulsó «Corregir» en ella. Envía solo los campos que cambian; services reemplaza la lista completa de trabajos.', [
+            ToolResult::fn(self::UPDATE_DRAFT, 'Cambia la propuesta EN FOCO (draft_id y version vigentes, ver PROPUESTAS PENDIENTES). Solo la propuesta EN FOCO: si el sistema le pidió datos faltantes, si el mecánico pulsó «Corregir» en ella o, si es su ÚNICA propuesta pendiente con vista previa, cuando el mensaje es una corrección INEQUÍVOCA de ella. Envía solo los campos que cambian; services reemplaza la lista completa de trabajos. El sistema envía la vista previa nueva (versión nueva); nada se abre sin su botón.', [
                 'type' => 'object',
                 'properties' => [
                     'draft_id' => ['type' => 'integer'],
@@ -178,6 +187,11 @@ class WorkshopTools implements AgentTools
                 'type' => 'object',
                 'properties' => new \stdClass,
             ]),
+            ToolResult::fn(self::ASSOCIATE_PENDING_PHOTOS, 'Cuando el mecánico ya envió fotos y pide asociarlas a una orden, o dice de qué placa son («relaciona estas fotos a HSZ039»), indica la placa: el sistema busca SUS fotos pendientes (las ya recibidas; no hace falta reenviarlas) y le envía la confirmación con botones (una orden abierta: confirmar; varias: elegir). NO asocia nada: solo el botón del mecánico asocia.', [
+                'type' => 'object',
+                'properties' => ['plate' => ['type' => 'string', 'description' => 'Placa que dijo el mecánico.']],
+                'required' => ['plate'],
+            ]),
             ToolResult::fn(self::SHOW_ORDER_PHOTOS, 'Reenvía al mecánico las fotos asociadas a una orden (y, si la orden está abierta, la opción de retirar alguna). Si indica una placa con varias órdenes con fotos, el sistema envía la lista para que elija: nunca elijas tú.', [
                 'type' => 'object',
                 'properties' => [
@@ -210,31 +224,41 @@ class WorkshopTools implements AgentTools
 - Una orden abierta sigue en curso; finalizarla es una acción explícita del mecánico: si lo pide, usa finalize_work_order (el sistema envía el botón «Finalizar»). Nunca digas que una orden quedó finalizada sin ese botón. Si hay varias órdenes abiertas de la misma placa, nunca elijas una (ni la más reciente): el sistema envía la lista.
 - El informe al cliente solo se envía cuando la orden está FINALIZADA.
 - Todos los trabajos de UN vehículo (aunque vengan en un solo audio) van en UNA sola propuesta. Si el mensaje o audio menciona VARIOS vehículos, no propongas nada: pide que envíe cada vehículo por separado.
-- Cada mensaje que describe trabajos realizados es una orden NUEVA (salvo que pida agregarlos o cambiarlos en una orden YA ABIERTA: ver CAMBIOS A ÓRDENES ABIERTAS): usa propose_work_order aunque haya propuestas pendientes, incluso de la misma placa. Nunca lo mezcles con una pendiente, nunca pidas cancelar otra propuesta para registrar la nueva y nunca canceles una sin que el mecánico lo pida. Cada propuesta tiene sus propios botones.
+- Cada mensaje que describe trabajos realizados es una orden NUEVA (salvo que pida agregarlos o cambiarlos en una orden YA ABIERTA —ver CAMBIOS A ÓRDENES ABIERTAS— o que corrija inequívocamente la propuesta EN FOCO): usa propose_work_order aunque haya propuestas pendientes, incluso de la misma placa. Nunca lo mezcles con una pendiente, nunca pidas cancelar otra propuesta para registrar la nueva y nunca canceles una sin que el mecánico lo pida. Cada propuesta tiene sus propios botones.
 - Si el mecánico dice que es una orden nueva, distinta o adicional, propón la nueva orden con los datos de su mensaje o audio.
-- Obligatorio para abrir: la placa. Los trabajos son opcionales al abrir (se exigen al finalizar). La fecha por defecto es hoy. Si a la propuesta EN FOCO le falta algo, pide SOLO eso (ver "Falta"). Cuando responda, usa update_work_order_draft con su draft_id, su version y ÚNICAMENTE los campos que faltan. Si su mensaje no responde exactamente a lo pedido (trae otra placa, trabajos, otro cliente u otros datos), NO actualices: es una orden nueva, usa propose_work_order. No preguntes por los opcionales.
+- Obligatorio para abrir: la placa. Los trabajos son opcionales al abrir (se exigen al finalizar). La fecha por defecto es hoy. Si a la propuesta EN FOCO le falta algo, pide SOLO eso (ver "Falta"). Cuando responda, usa update_work_order_draft con su draft_id, su version y ÚNICAMENTE los campos que faltan (si falta el teléfono del cliente, puede acompañarlo su nombre). Si su mensaje no responde exactamente a lo pedido (trae otra placa, trabajos u otros datos), NO actualices: es una orden nueva, usa propose_work_order. No preguntes por los opcionales.
 - Solo la propuesta marcada EN FOCO acepta cambios por mensaje. Las demás se deciden con sus botones.
-- Si pide ver su propuesta o dice que no le llegaron los botones, usa show_pending_draft (con draft_id si tiene varias). La vista previa la envía el sistema: no afirmes que llegó; dile que la revise.
-- Para corregir, el mecánico debe pulsar «Corregir» en la vista previa vigente de ESA propuesta; entonces queda EN FOCO y usas update_work_order_draft con los cambios. Sin ese botón la corrección se rechaza: indícale que lo pulse.
+- Corrección por mensaje de la propuesta EN FOCO con vista previa: si el mecánico corrige INEQUÍVOCAMENTE esa propuesta («no, eran 40 mil», «quítale la alineación», «la placa es HSZ093», «agrégale el cambio de aceite»), usa update_work_order_draft con su draft_id, su version y solo lo que cambia (services: la lista completa). No hace falta que pulse «Corregir». Si describe trabajos de un vehículo sin referirse a la propuesta, es una orden nueva (propose_work_order). Si no está claro si corrige la propuesta o es otra orden, pregúntale antes de llamar cualquier herramienta.
+- Si pide ver su propuesta o dice que no le llegaron los botones, usa show_pending_draft (con draft_id si tiene varias). La vista previa la envía el sistema: no afirmes que llegó.
+- Si ninguna propuesta está EN FOCO (varias pendientes), una corrección por mensaje no se puede aplicar: pregunta a cuál se refiere y pídele pulsar «Corregir» en ESA vista previa; entonces queda EN FOCO y usas update_work_order_draft.
 - La autorización del cliente para recibir el informe NO la decides tú: solo existe si el mecánico pulsa el botón correspondiente, después de abrir la orden.
 - Para órdenes ya registradas: set_work_order_customer (teléfono/nombre), request_report_authorization y send_work_order_report. Un informe ya enviado solo se reenvía si el mecánico lo pide: usa send_work_order_report con resend=true (envía el botón; el mecánico confirma).
 - report_status «unknown» significa que no se sabe si el cliente recibió el informe: dilo así, no afirmes que llegó ni que falló, y nunca lo reintentes por tu cuenta.
-- Informa los resultados tal como los devuelve la tool. Solo puedes consultar órdenes de este taller.
+- Solo puedes consultar órdenes de este taller.
 - Ante CUALQUIER pregunta sobre órdenes, trabajos, historial, kilometraje o totales, llama find_work_orders en ESTE turno, aunque en la conversación ya haya una respuesta anterior: los datos cambian y la placa puede ser otra. Nunca afirmes que no hay órdenes sin haber consultado.
 - Si la consulta no encuentra órdenes, di qué placa (o filtro) buscaste y pide al mecánico que la confirme: una placa dictada por audio puede transcribirse mal.
-- No repitas como tuyos los mensajes que el sistema envía al pulsar botones (p. ej. «Esa propuesta ya fue aprobada, cancelada o venció»). Una orden FINALIZADA no admite cambios por este medio (solo su teléfono o nombre de cliente con set_work_order_customer): si lo piden, explícalo.
+- No repitas como tuyos los mensajes que el sistema envía al pulsar botones. Una orden FINALIZADA no admite cambios por este medio (solo su teléfono o nombre de cliente con set_work_order_customer): si lo piden, explícalo.
+
+### NOMBRES Y RESULTADOS
+- Una propuesta (draft_id) se llama «Propuesta #X» y todavía NO es una orden. Al pulsar «Abrir orden» pasa a ser la «Orden #Y» (order_id); en find_work_orders, proposal_id indica de qué propuesta vino. Nunca uses el número de una propuesta como número de orden ni al revés.
+- Cuando un resultado trae status, message, next_steps y refs (draft_id = Propuesta #, work_order_id = Orden #), comunica el message (salvo que traiga reply_rule: ya se envió) y ofrece SOLO esos next_steps. agent_note es una indicación para ti: no la muestres. Si la herramienta devuelve un error, explica error.message y no digas que se hizo. Nunca inventes estados, trabajos ni pasos siguientes.
+- En consultas nombra el estado de cada orden con status_label y el del informe con report_status_label, tal cual; los trabajos son solo los de services, y los pasos posibles solo los de next_steps.
 
 ### FOTOGRAFÍAS
-- Las fotos las recibe el SISTEMA cuando el mecánico las envía (sin ti): las guarda como pendientes y le envía botones para asociarlas a una orden ABIERTA del mismo vehículo. Tú nunca asocias, retiras ni eliges la orden de una foto, y nunca pidas confirmación de algo que no puedas hacer con una herramienta o un botón del sistema.
-- Para agregar fotos a una orden abierta: que las envíe como imagen con la placa en el texto de la foto. Son opcionales: nunca impiden abrir, cambiar ni finalizar una orden, y no se envían al cliente ni van en el informe.
-- Si pide ver o asociar fotos pendientes, usa show_pending_photos. Si pide ver (o retirar) las fotos de una orden, usa show_work_order_photos. También puede escribir «fotos pendientes» o «fotos orden 12».
+- Las fotos las recibe el SISTEMA cuando el mecánico las envía (sin ti): las guarda como pendientes y le envía botones para asociarlas a una orden ABIERTA del mismo vehículo. Tú nunca asocias, retiras ni eliges la orden de una foto, ni afirmes que una foto quedó asociada, retirada o enviada (lo confirma el sistema cuando el mecánico pulsa sus botones), y nunca pidas confirmación de algo que no puedas hacer con una herramienta o un botón del sistema.
+- Para agregar fotos NUEVAS a una orden abierta: que las envíe como imagen con la placa en el texto de la foto. Son opcionales: nunca impiden abrir, cambiar ni finalizar una orden, y no se envían al cliente ni van en el informe.
+- Las fotos ya enviadas quedan guardadas como pendientes: NUNCA pidas reenviarlas. Si pide asociarlas o dice de qué placa son, usa associate_pending_photos con esa placa. Si pide ver o asociar fotos pendientes sin decir la placa, usa show_pending_photos. Si pide ver (o retirar) las fotos de una orden, usa show_work_order_photos. También puede escribir «fotos pendientes» o «fotos orden 12».
 - Una orden finalizada no admite fotos nuevas ni retirar las que tiene.
+
+### RESPUESTAS DEL SISTEMA
+- Si una herramienta devuelve reply_rule, el sistema ya respondió esa acción con su propio mensaje: no lo repitas ni lo confirmes. Si el mecánico preguntó además otra cosa en el mismo mensaje, empieza tu texto con [RESPUESTA APARTE] y responde solo esa pregunta; sin esa marca tu texto no se envía.
 
 ### CAMBIOS A ÓRDENES ABIERTAS
 - Si el mecánico pide agregar, editar o eliminar trabajos, o cambiar kilometraje, observaciones o próximo mantenimiento de una orden YA ABIERTA («agrégale…», «a la orden #12…», «quita…», «el costo era…»), usa propose_work_order_changes. Si no está claro si es una orden nueva o un cambio a una abierta, pregúntale.
 - Antes de editar o eliminar trabajos, consulta la orden con find_work_orders en ESTE turno: usa el número position de cada trabajo de la versión actual. Nunca adivines posiciones.
 - Tú NO guardas cambios: el sistema envía la vista previa completa con «Guardar cambios», «Corregir» y «Descartar». Nunca digas que los cambios quedaron guardados.
 - Si hay varias órdenes abiertas de la placa, el sistema envía la lista: nunca elijas una.
+- Si pide agregar trabajos y no hay orden abierta (el error trae details.new_order_offer), confirma que recibiste esos trabajos, di que no hay orden abierta de esa placa y OFRECE preparar una propuesta de orden nueva con ellos. Solo si acepta, usa propose_work_order con esa placa y esos trabajos. Nunca digas que se agregaron ni que se abrió una orden.
 - Observaciones: append_notes agrega al final (no copies el texto anterior); set_notes reemplaza todo el texto. Usa el texto exacto del mecánico, sin resumirlo ni reescribirlo.
 - Si el mecánico pulsó «Corregir» en una propuesta de cambios (ver PROPUESTAS DE CAMBIOS), vuelve a llamar propose_work_order_changes con TODOS los cambios definitivos de esa orden.
 - La placa y el teléfono no se cambian así: el teléfono o nombre del cliente con set_work_order_customer; la placa no se corrige por este medio.
@@ -252,15 +276,15 @@ TXT;
             $state = match ($draft->status) {
                 WorkOrderDraft::COLLECTING => 'faltan datos. Falta: ' . $this->drafts->fieldLabels($this->drafts->requestedFields($draft, $this->actor->store)) . ' (solo se puede completar eso)',
                 WorkOrderDraft::CORRECTING => 'el mecánico pulsó «Corregir»: espera su corrección',
-                default => 'vista previa enviada; espera Abrir orden, Corregir o Cancelar con sus botones',
+                default => 'vista previa enviada; espera Abrir orden, Corregir o Cancelar con sus botones' . ($draft->id === $focusId ? '; acepta correcciones inequívocas por mensaje' : ''),
             };
 
-            return "- draft_id={$draft->id}, version={$draft->version}" . ($draft->id === $focusId ? ' [EN FOCO]' : '')
+            return "- Propuesta #{$draft->id}: draft_id={$draft->id}, version={$draft->version}" . ($draft->id === $focusId ? ' [EN FOCO]' : '')
                 . ", estado: {$state}.\n  Datos: " . json_encode($draft->data, JSON_UNESCAPED_UNICODE);
         });
 
         return $rules . "\n\n### PROPUESTAS PENDIENTES (más recientes primero)\n" . $lines->implode("\n")
-            . ($focusId ? '' : "\nNinguna está EN FOCO: un mensaje no puede cambiar ninguna; un mensaje con trabajos es una orden nueva.");
+            . ($focusId ? '' : "\nNinguna está EN FOCO.");
     }
 
     /**
@@ -283,6 +307,43 @@ TXT;
         }
 
         return $this->deliver($draft) ? $amendmentNotice : self::PREVIEW_FAILED_NOTICE;
+    }
+
+    public function deliveredOwnReply(): bool
+    {
+        return $this->ownReply;
+    }
+
+    /**
+     * Marca con la que la IA indica que su texto responde OTRA pregunta del
+     * mismo mensaje (no la acción, que ya respondió el sistema).
+     */
+    public const SEPARATE_ANSWER = '[RESPUESTA APARTE]';
+
+    private const REPLY_RULE = 'El sistema ya envió (o enviará al terminar tu respuesta) el mensaje de esta acción: NO lo repitas, resumas ni confirmes. Si en el mismo mensaje el mecánico preguntó ADEMÁS otra cosa distinta de esta acción, empieza tu texto con ' . self::SEPARATE_ANSWER . ' y responde SOLO esa pregunta. Sin esa marca tu texto no se envía.';
+
+    /**
+     * Cuando el sistema ya entregó la respuesta de la acción, el texto de la
+     * IA solo se envía si responde otra pregunta (marcado con
+     * SEPARATE_ANSWER). Devuelve ese texto sin la marca, o null.
+     */
+    public function separateAnswer(string $text): ?string
+    {
+        $text = trim($text);
+
+        if (!str_starts_with($text, self::SEPARATE_ANSWER)) {
+            return null;
+        }
+
+        $answer = trim(substr($text, strlen(self::SEPARATE_ANSWER)));
+
+        return $answer !== '' ? $answer : null;
+    }
+
+    /** La acción en curso ya entrega (o entregará al terminar) su propio mensaje. */
+    private function deliversReply(): bool
+    {
+        return $this->ownReply || $this->previewDraftId !== null || $this->amendmentPreviews !== [];
     }
 
     /** Propuestas de cambios activas del gestor (estado para la IA). */
@@ -327,6 +388,7 @@ TXT;
 
             if (app(\App\Services\Workshop\WorkOrderAmendmentService::class)->sendPreview($draft, $this->manager->phone)) {
                 $this->previewed[$key] = true;
+                $this->ownReply = true;
             } else {
                 $failed = true;
             }
@@ -349,6 +411,7 @@ TXT;
         $sent = $this->drafts->sendPreview($draft, $this->manager->phone);
         if ($sent) {
             $this->previewed[$key] = true;
+            $this->ownReply = true;
         }
 
         return $sent;
@@ -362,8 +425,10 @@ TXT;
             return ToolResult::error('invalid_arguments', 'Argumentos inválidos.');
         }
 
+        $delivering = $this->deliversReply();
+
         try {
-            return match ($name) {
+            $result = match ($name) {
                 self::PROPOSE_WORK_ORDER => $this->propose($args),
                 self::UPDATE_DRAFT => $this->update($args),
                 self::DISCARD_DRAFT => $this->discard($args),
@@ -374,18 +439,19 @@ TXT;
                 self::FIND_WORK_ORDERS => $this->find($args),
                 self::FINALIZE_WORK_ORDER => $this->finalize($args),
                 self::PROPOSE_CHANGES => $this->proposeChanges($args),
-                self::SHOW_PENDING_PHOTOS => ToolResult::ok(app(\App\Services\Workshop\WorkOrderPhotoHandler::class)->sendPendingList($this->manager, $this->manager->phone)),
-                self::SHOW_ORDER_PHOTOS => ToolResult::ok(app(\App\Services\Workshop\WorkOrderPhotoHandler::class)->offerOrderPhotos(
-                    $this->manager,
-                    filled($args['order_id'] ?? null) ? (int) $args['order_id'] : null,
-                    isset($args['plate']) ? (string) $args['plate'] : null,
-                    $this->manager->phone,
-                )),
+                self::SHOW_PENDING_PHOTOS, self::SHOW_ORDER_PHOTOS, self::ASSOCIATE_PENDING_PHOTOS => $this->photos($name, $args),
                 default => ToolResult::error('unknown_tool', "Tool desconocida: {$name}"),
             };
         } catch (WorkOrderException $e) {
-            return ToolResult::fromException($e);
+            $result = ToolResult::fromException($e);
         }
+
+        // Esta llamada hizo que el sistema responda la acción: la IA no la repite.
+        if (!$delivering && $this->deliversReply()) {
+            $result['reply_rule'] = self::REPLY_RULE;
+        }
+
+        return $result;
     }
 
     private function propose(array $args): array
@@ -412,7 +478,7 @@ TXT;
 
         // Reproceso del mismo mensaje: nada nuevo que mostrar.
         if (!$proposal->changed) {
-            return ToolResult::ok(['status' => 'already_proposed', 'draft_id' => $proposal->draft->id, 'version' => $proposal->draft->version]);
+            return $this->outcome('already_proposed', "La {$this->drafts->proposalLabel($proposal->draft)} de este mensaje ya está preparada (versión {$proposal->draft->version}); no se creó otra.", $this->proposalSteps($proposal->draft), $proposal->draft->id, extra: ['draft_id' => $proposal->draft->id, 'version' => $proposal->draft->version]);
         }
 
         $this->runDraft = $proposal->draft;
@@ -445,24 +511,27 @@ TXT;
 
     private function proposalResult(\App\Services\Workshop\DraftProposal $proposal): array
     {
+        $draft = $proposal->draft;
+        $label = $this->drafts->proposalLabel($draft);
+
         if (!$proposal->isComplete()) {
-            return ToolResult::ok([
-                'status' => 'incomplete',
-                'draft_id' => $proposal->draft->id,
-                'version' => $proposal->draft->version,
+            $requested = $this->drafts->fieldLabels($this->drafts->requestedFields($draft, $this->actor->store));
+
+            return $this->outcome('incomplete', "A la {$label} le falta: {$requested}. No se registró nada.", ["Enviar: {$requested}", 'Pulsar «Cancelar» si es otra orden'], $draft->id, extra: [
+                'draft_id' => $draft->id,
+                'version' => $draft->version,
                 'missing' => $proposal->missing,
                 'errors' => $proposal->errors,
-                'message' => 'No se registró nada. Pide solo lo que falta o corrige lo inválido.',
+                'agent_note' => 'Pide solo lo que falta o corrige lo inválido.',
             ]);
         }
 
-        $this->previewDraftId = $proposal->draft->id;
+        $this->previewDraftId = $draft->id;
 
-        return ToolResult::ok([
-            'status' => 'preview_queued',
-            'draft_id' => $proposal->draft->id,
-            'version' => $proposal->draft->version,
-            'message' => 'El sistema enviará la vista previa con botones al terminar tu respuesta (no afirmes que ya llegó; si falla, el sistema avisa). La orden NO está registrada hasta que el mecánico pulse «Aprobar». Responde en una frase pidiéndole que la revise.',
+        return $this->outcome('preview_queued', "Vista previa de la {$label} (versión {$draft->version}) enviada. Todavía NO es una orden: se abre solo al pulsar «" . array_values($this->drafts->buttons($draft))[0] . '».', $this->proposalSteps($draft), $draft->id, extra: [
+            'draft_id' => $draft->id,
+            'version' => $draft->version,
+            'agent_note' => 'El sistema enviará al mecánico la vista previa completa (con el total) y sus botones al terminar tu respuesta: esa vista previa ES la respuesta a esta acción (ver reply_rule). Si la vista previa no llega, el sistema avisa.',
         ]);
     }
 
@@ -483,9 +552,15 @@ TXT;
             return ToolResult::error('delivery_failed', 'WhatsApp no entregó el mensaje. La propuesta sigue pendiente y no se registró nada; pide al mecánico que lo intente de nuevo en unos minutos.');
         }
 
-        return ToolResult::ok($draft->status === WorkOrderDraft::COLLECTING
-            ? ['status' => 'missing_data_shown', 'draft_id' => $draft->id, 'version' => $draft->version, 'missing' => $this->drafts->fieldLabels($this->drafts->requestedFields($draft, $this->actor->store))]
-            : ['status' => 'preview_resent', 'draft_id' => $draft->id, 'version' => $draft->version]);
+        $label = $this->drafts->proposalLabel($draft);
+
+        if ($draft->status === WorkOrderDraft::COLLECTING) {
+            $missing = $this->drafts->fieldLabels($this->drafts->requestedFields($draft, $this->actor->store));
+
+            return $this->outcome('missing_data_shown', "Se reenvió la {$label}: le falta {$missing}.", ["Enviar: {$missing}", 'Pulsar «Cancelar» si es otra orden'], $draft->id, extra: ['draft_id' => $draft->id, 'version' => $draft->version, 'missing' => $missing]);
+        }
+
+        return $this->outcome('preview_resent', "Se reenvió la vista previa vigente de la {$label} (versión {$draft->version}).", $this->proposalSteps($draft), $draft->id, extra: ['draft_id' => $draft->id, 'version' => $draft->version]);
     }
 
     private function discard(array $args): array
@@ -498,7 +573,7 @@ TXT;
 
         $this->drafts->reject($pending, null, $this->actor);
 
-        return ToolResult::ok(['status' => 'discarded', 'draft_id' => $pending->id, 'message' => 'Propuesta descartada. No se registró ninguna orden. Las demás propuestas pendientes siguen igual.']);
+        return $this->outcome('discarded', "{$this->drafts->proposalLabel($pending)} cancelada. No se registró ninguna orden. Las demás propuestas pendientes siguen igual.", [], $pending->id, extra: ['draft_id' => $pending->id]);
     }
 
     /**
@@ -534,13 +609,13 @@ TXT;
             $this->buttons->sendAuthorizationPrompt($order, $this->manager->phone);
         }
 
-        return ToolResult::ok([
-            'order' => $this->summary($order),
-            'report_authorized' => $authorized,
-            'message' => $authorized
-                ? 'Cliente actualizado. El informe NO se envió: usa send_work_order_report si el mecánico lo pide.'
-                : 'Cliente actualizado. Se enviaron al mecánico botones para declarar si el cliente autorizó el informe; sin esa declaración no se envía.',
-        ]);
+        $summary = $this->summary($order);
+
+        return $this->outcome('customer_updated', "Cliente de la {$this->drafts->orderLabel($order)} actualizado. El informe NO se envió."
+            . ($authorized ? '' : ' Se enviaron los botones para declarar si el cliente autorizó recibirlo; sin esa declaración no se envía.'), $summary['next_steps'], orderId: $order->id, extra: [
+                'order' => $summary,
+                'report_authorized' => $authorized,
+            ]);
     }
 
     private function requestAuthorization(array $args): array
@@ -551,9 +626,13 @@ TXT;
             return ToolResult::error('missing_phone', 'La orden no tiene teléfono del cliente.');
         }
 
-        $this->buttons->sendAuthorizationPrompt($order, $this->manager->phone);
+        if (!$this->buttons->sendAuthorizationPrompt($order, $this->manager->phone)) {
+            return ToolResult::error('delivery_failed', 'WhatsApp no entregó los botones. No se registró nada; pide al mecánico que lo intente de nuevo en unos minutos.');
+        }
 
-        return ToolResult::ok(['status' => 'buttons_sent', 'message' => 'Se enviaron al mecánico los botones para declarar la autorización.']);
+        $this->ownReply = true;
+
+        return $this->outcome('buttons_sent', "Se enviaron los botones para declarar si el cliente autorizó recibir el informe de la {$this->drafts->orderLabel($order)}.", ['Pulsar «Autorizó el envío» o «No enviar»'], orderId: $order->id);
     }
 
     private function sendReport(array $args): array
@@ -562,7 +641,7 @@ TXT;
 
         // El reenvío lo decide el mecánico con un botón: la IA solo lo ofrece.
         if (!empty($args['resend'])) {
-            app(\App\Services\Workshop\WorkshopReportHandler::class)->sendPrompt($order, $this->manager->phone);
+            $this->ownReply = app(\App\Services\Workshop\WorkshopReportHandler::class)->sendPrompt($order, $this->manager->phone) || $this->ownReply;
 
             return ToolResult::ok(['status' => 'buttons_sent', 'message' => 'Se envió al mecánico el botón para confirmar el envío. No se ha enviado nada todavía.']);
         }
@@ -571,16 +650,34 @@ TXT;
         $key = $this->actor->reference ? "msg:{$this->actor->reference}:{$order->id}" : null;
         $result = $this->reports->request($order, $this->actor, \App\Services\Workshop\WorkOrderReportService::MODE_SEND, $key);
 
+        // El mensaje del sistema (estado del informe + botón) es la respuesta.
         if (in_array($result->code, [\App\Services\Workshop\ReportRequestResult::ALREADY_SENT, \App\Services\Workshop\ReportRequestResult::OUTCOME_UNKNOWN], true)) {
-            app(\App\Services\Workshop\WorkshopReportHandler::class)->sendPrompt($order, $this->manager->phone);
+            if (!app(\App\Services\Workshop\WorkshopReportHandler::class)->sendPrompt($order, $this->manager->phone)) {
+                return ToolResult::error($result->code, $result->message() . ' WhatsApp no entregó el botón para decidir si se envía otra vez: explícalo al mecánico. No lo reenvíes tú.');
+            }
 
-            return ToolResult::error($result->code, $result->message() . ' Se envió al mecánico el botón para decidir si lo envía otra vez; no lo reenvíes tú.');
+            $this->ownReply = true;
+
+            return ToolResult::error($result->code, $result->message() . ' Se envió al mecánico ese estado con el botón para decidir si lo envía otra vez; no lo reenvíes tú.');
         }
 
         if ($result->code === \App\Services\Workshop\ReportRequestResult::NOT_AUTHORIZED) {
-            $this->buttons->sendAuthorizationPrompt($order, $this->manager->phone);
+            $problem = $this->reports->authorizationProblem($order) ?? $result->message();
 
-            return ToolResult::error($result->code, ($this->reports->authorizationProblem($order) ?? $result->message()) . ' Se enviaron al mecánico los botones para declararla.');
+            // Solo la falta de declaración se resuelve con los botones (no
+            // la falta de teléfono ni que el cliente haya revocado): en esos
+            // casos la IA explica el motivo y el paso siguiente.
+            if ($problem !== \App\Services\Workshop\WorkOrderReportService::MISSING_DECLARATION) {
+                return ToolResult::error($result->code, $problem . ' No se envió el informe.' . ($order->customer_phone ? '' : ' Para agregar el teléfono usa set_work_order_customer.'));
+            }
+
+            if (!$this->buttons->sendAuthorizationPrompt($order, $this->manager->phone, 'No se envió el informe: falta declarar si el cliente autorizó recibirlo.')) {
+                return ToolResult::error($result->code, $problem . ' No se envió el informe y WhatsApp no entregó los botones para declararla: pide al mecánico que lo intente de nuevo en unos minutos.');
+            }
+
+            $this->ownReply = true;
+
+            return ToolResult::error($result->code, $problem . ' No se envió el informe. Se enviaron al mecánico ese motivo y los botones para declararla.');
         }
 
         return $result->ok()
@@ -597,7 +694,13 @@ TXT;
             $this->manager->phone,
         );
 
-        return ToolResult::ok($offer);
+        // El sistema ya envió el resumen con «Finalizar» o la lista para elegir.
+        $this->ownReply = true;
+        $orderId = $offer['order_id'] ?? null;
+
+        return $this->outcome($offer['status'], $offer['message'], $offer['status'] === 'choice_sent'
+            ? ['Elegir en la lista la orden que se finaliza']
+            : ['Pulsar «Finalizar» para finalizar la orden', 'Pulsar «Seguir editando» para dejarla abierta'], orderId: $orderId, extra: array_diff_key($offer, array_flip(['status', 'message'])));
     }
 
     private function proposeChanges(array $args): array
@@ -612,35 +715,89 @@ TXT;
                 is_array($args['changes'] ?? null) ? $args['changes'] : [],
             );
         } catch (WorkOrderException $e) {
-            return ToolResult::error($e->errorCode, trim($e->getMessage() . ' ' . implode(' ', $e->errors)) . ' No se guardó nada.');
+            return $this->newOrderOffer($e, $args)
+                ?? ToolResult::error($e->errorCode, trim($e->getMessage() . ' ' . implode(' ', $e->errors)) . ' No se guardó nada.');
         }
 
         $draft = $result['draft'];
 
         if ($result['choice']) {
             $amendments->sendChoice($draft, $result['choice'], $this->manager->phone);
+            $this->ownReply = true;
 
-            return ToolResult::ok([
-                'status' => 'choice_sent',
+            return $this->outcome('choice_sent', 'Hay ' . $result['choice']->count() . " órdenes abiertas de {$draft->data['plate']}: se envió la lista para elegir a cuál aplicar los cambios. No se guardó nada.", ['Elegir en la lista la orden a la que se aplican los cambios'], extra: [
                 'proposal_id' => $draft->id,
-                'message' => 'Hay ' . $result['choice']->count() . " órdenes abiertas de {$draft->data['plate']}: se envió la lista para que el mecánico elija a cuál aplicar los cambios. No elijas tú ni digas que se guardó nada.",
                 'orders' => $result['choice']->map(fn (WorkOrder $o) => ['order_id' => $o->id, 'opened_at' => $o->created_at?->format('Y-m-d H:i'), 'items' => $o->items->count()])->all(),
+                'agent_note' => 'No elijas tú ni digas que se guardó nada.',
             ]);
         }
 
         if (!$result['changed']) {
-            return ToolResult::ok(['status' => 'already_proposed', 'proposal_id' => $draft->id, 'version' => $draft->version]);
+            return $this->outcome('already_proposed', "Esos cambios a la Orden #{$draft->work_order_id} ya están en su vista previa; no se creó otra.", self::AMENDMENT_STEPS, orderId: $draft->work_order_id, extra: ['proposal_id' => $draft->id, 'version' => $draft->version]);
         }
 
         $this->amendmentPreviews[$draft->id] = true;
 
-        return ToolResult::ok([
-            'status' => 'preview_queued',
+        return $this->outcome('preview_queued', "Vista previa de los cambios a la Orden #{$draft->work_order_id} enviada. NADA está guardado hasta pulsar «Guardar cambios».", self::AMENDMENT_STEPS, orderId: $draft->work_order_id, extra: [
             'proposal_id' => $draft->id,
             'order_id' => $draft->work_order_id,
             'version' => $draft->version,
-            'message' => 'El sistema enviará la vista previa completa con «Guardar cambios», «Corregir» y «Descartar» al terminar tu respuesta. NADA está guardado hasta que el mecánico pulse «Guardar cambios». Responde en una frase pidiéndole que la revise.',
+            'agent_note' => 'El sistema enviará la vista previa completa al terminar tu respuesta: esa vista previa ES la respuesta a esta acción (ver reply_rule).',
         ]);
+    }
+
+    /**
+     * Trabajos para agregar sin orden abierta donde incorporarlos (ninguna
+     * abierta de la placa, o la orden indicada ya está finalizada): no se
+     * guarda nada; la IA confirma que los recibió y OFRECE preparar una
+     * propuesta de orden nueva con ellos (propose_work_order solo si acepta;
+     * la orden se sigue abriendo con su botón). Null si no aplica.
+     */
+    private function newOrderOffer(WorkOrderException $e, array $args): ?array
+    {
+        if (!in_array($e->errorCode, ['no_open_order', 'order_finalized'], true)) {
+            return null;
+        }
+
+        $services = collect(is_array($args['changes'] ?? null) ? $args['changes'] : [])
+            ->filter(fn ($c) => is_array($c) && ($c['op'] ?? null) === 'add_item' && filled($c['description'] ?? null))
+            ->map(fn (array $c) => ['description' => trim((string) $c['description']), 'cost' => is_numeric($c['cost'] ?? null) ? (float) $c['cost'] : null])
+            ->values()
+            ->all();
+
+        if ($services === []) {
+            return null;
+        }
+
+        $plate = $e->errorCode === 'order_finalized'
+            ? $this->queries->order($this->actor->store, (int) $args['order_id'])->vehicle->plate
+            : Vehicle::normalizePlate((string) ($args['plate'] ?? ''));
+
+        return ToolResult::error($e->errorCode, $e->getMessage() . " No se guardó nada. Dile al mecánico que recibiste los trabajos (enuméralos con su costo, si lo dijo), que no hay una orden abierta de {$plate} donde agregarlos, y pregúntale si quiere que prepare una propuesta de orden NUEVA con esos trabajos. No llames propose_work_order hasta que acepte; si acepta, llámala con esa placa y esos trabajos (el sistema enviará la vista previa y la orden solo se abre con su botón).", [
+            'new_order_offer' => ['plate' => $plate, 'services' => $services],
+        ]);
+    }
+
+    /**
+     * Fotos: el sistema envía la lista, las fotos o la propuesta de
+     * asociación con botones (esa es la respuesta). Nunca asocia.
+     *
+     * @throws WorkOrderException
+     */
+    private function photos(string $name, array $args): array
+    {
+        $handler = app(\App\Services\Workshop\WorkOrderPhotoHandler::class);
+        $plate = isset($args['plate']) ? (string) $args['plate'] : null;
+
+        $result = match ($name) {
+            self::SHOW_PENDING_PHOTOS => $handler->sendPendingList($this->manager, $this->manager->phone),
+            self::SHOW_ORDER_PHOTOS => $handler->offerOrderPhotos($this->manager, filled($args['order_id'] ?? null) ? (int) $args['order_id'] : null, $plate, $this->manager->phone),
+            default => $handler->offerPendingForPlate($this->manager, (string) $plate, $this->manager->phone),
+        };
+
+        $this->ownReply = true;
+
+        return ToolResult::ok($result);
     }
 
     private function find(array $args): array
@@ -661,8 +818,12 @@ TXT;
 
         return [
             'order_id' => $order->id,
+            'label' => "Orden #{$order->id}",
+            // Propuesta que la abrió (si vino de una): «Propuesta #X» → «Orden #Y».
+            'proposal_id' => str_starts_with((string) $order->source_reference, 'draft:') ? (int) substr($order->source_reference, 6) : null,
             'plate' => $order->vehicle->plate,
             'status' => $order->status,
+            'status_label' => WorkOrder::STATUSES[$order->status] ?? $order->status,
             'service_date' => $order->service_date->format('Y-m-d'),
             'created_at' => $order->created_at?->setTimezone($this->actor->store->localTimezone())->format('Y-m-d H:i'),
             'mileage' => $order->mileage,
@@ -674,8 +835,80 @@ TXT;
             'customer_name' => $order->customer_name,
             'customer_phone' => $order->customer_phone,
             'report_status' => $order->report_status,
+            'report_status_label' => WorkOrder::REPORT_STATUSES[$order->report_status] ?? $order->report_status,
             'revision' => $order->revision,
             'report_authorized' => $this->reports->isAuthorized($order),
+            'next_steps' => $this->orderSteps($order),
         ];
+    }
+
+    /**
+     * Siguientes pasos REALES de una orden según su estado (H-11), calculados
+     * por el backend; la IA no los inventa.
+     *
+     * @return list<string>
+     */
+    private function orderSteps(WorkOrder $order): array
+    {
+        $problem = $this->reports->authorizationProblem($order);
+        $authStep = match (true) {
+            !$order->customer_phone => 'Agregar el teléfono del cliente para poder enviarle el informe',
+            $problem === \App\Services\Workshop\WorkOrderReportService::MISSING_DECLARATION => 'Declarar si el cliente autorizó recibir el informe',
+            $problem !== null => "No se puede enviar el informe: {$problem}",
+            default => null,
+        };
+
+        if ($order->isOpen()) {
+            return array_values(array_filter([
+                'Agregar o cambiar trabajos, kilometraje u observaciones',
+                $order->items->isEmpty() ? 'Agregar al menos un trabajo antes de finalizarla' : 'Finalizarla cuando termine la intervención',
+                $authStep,
+                'El informe solo se envía cuando la orden esté finalizada',
+            ]));
+        }
+
+        if ($authStep !== null) {
+            return [$authStep, 'Una orden finalizada no admite cambios de trabajos'];
+        }
+
+        return [
+            match ($order->report_status) {
+                WorkOrder::REPORT_SENT => 'Informe enviado: reenviarlo solo si el mecánico lo pide',
+                WorkOrder::REPORT_SENDING => 'Informe en envío: esperar la confirmación',
+                WorkOrder::REPORT_UNKNOWN => 'No se sabe si el cliente recibió el informe: reenviarlo solo si el mecánico lo decide',
+                default => 'Enviar el informe al cliente',
+            },
+            'Una orden finalizada no admite cambios de trabajos',
+        ];
+    }
+
+    /** Pasos de una propuesta de apertura según su estado y sus botones reales. */
+    private function proposalSteps(WorkOrderDraft $draft): array
+    {
+        $open = array_values($this->drafts->buttons($draft))[0];
+
+        return [
+            "Pulsar «{$open}» para abrir la orden",
+            $this->drafts->focusFor($this->actor)?->id === $draft->id ? 'Escribir la corrección o pulsar «Corregir»' : 'Pulsar «Corregir» para cambiarla',
+            'Pulsar «Cancelar» si no corresponde',
+        ];
+    }
+
+    private const AMENDMENT_STEPS = ['Pulsar «Guardar cambios» para guardarlos', 'Pulsar «Corregir» para cambiarlos', 'Pulsar «Descartar» si no corresponden'];
+
+    /**
+     * Resultado normalizado de una operación conversacional (H-13):
+     * status, message (redactado por el backend, listo para el mecánico),
+     * next_steps (acciones disponibles, decididas por el backend) y refs
+     * (draft_id = Propuesta #, work_order_id = Orden #). Se omiten los vacíos.
+     */
+    private function outcome(string $status, string $message, array $nextSteps = [], ?int $draftId = null, ?int $orderId = null, array $extra = []): array
+    {
+        return ToolResult::ok(array_filter([
+            'status' => $status,
+            'message' => $message,
+            'next_steps' => $nextSteps,
+            'refs' => array_filter(['draft_id' => $draftId, 'work_order_id' => $orderId]),
+        ], fn ($v) => $v !== [] && $v !== null) + $extra);
     }
 }

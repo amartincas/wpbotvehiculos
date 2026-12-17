@@ -40,6 +40,7 @@ class OwnerTools implements AgentTools
 ### HISTORIAL (propietario registrado)
 - Para consultar vehículos o trabajos usa SIEMPRE las tools; responde solo con lo que devuelven. No inventes trabajos, fechas ni costos.
 - Indica el taller que realizó cada trabajo.
+- Usa status_label: una orden «Abierta» es una intervención en curso; no presentes sus trabajos como terminados.
 TXT;
     }
 
@@ -59,6 +60,8 @@ TXT;
                 ->map(fn (WorkOrder $o) => [
                     'plate' => $o->vehicle->plate,
                     'workshop' => $o->store->name,
+                    // Abierta = intervención en curso (no terminada); Finalizada = terminada.
+                    'status_label' => WorkOrder::STATUSES[$o->status] ?? $o->status,
                     'service_date' => $o->service_date->format('Y-m-d'),
                     'mileage' => $o->mileage,
                     'services' => $o->items->map(fn ($i) => ['description' => $i->description, 'cost' => $i->cost !== null ? (float) $i->cost : null])->all(),

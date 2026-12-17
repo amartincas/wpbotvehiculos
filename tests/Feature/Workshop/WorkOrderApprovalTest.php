@@ -132,7 +132,7 @@ describe('captura y aprobación por WhatsApp', function () {
         expect($order->items->pluck('description')->all())->toBe(['Cambio de aceite'])
             ->and($order->report_status)->toBe(WorkOrder::REPORT_PENDING)
             ->and($draft->fresh()->only(['status', 'work_order_id']))->toBe(['status' => 'approved', 'work_order_id' => $order->id])
-            ->and(apLastReply(AP_MECHANIC))->toContain("Orden #{$order->id} abierta")->toContain('no tiene teléfono');
+            ->and(apLastReply(AP_MECHANIC))->toContain("La Propuesta #{$draft->id} abrió la Orden #{$order->id}")->toContain('no tiene teléfono');
     });
 
     it('audio con varios trabajos del mismo vehículo: una sola orden con todos los trabajos', function () {
@@ -201,7 +201,7 @@ describe('captura y aprobación por WhatsApp', function () {
 
         apPress(AP_MECHANIC, "wod:edit:{$draft->id}:1");
         expect($draft->fresh()->status)->toBe(WorkOrderDraft::CORRECTING)
-            ->and(apLastReply(AP_MECHANIC))->toContain('Escribe qué quieres corregir')->toContain("#{$draft->id} versión 1");
+            ->and(apLastReply(AP_MECHANIC))->toContain('Escribe qué quieres corregir')->toContain("Propuesta #{$draft->id} (versión 1");
 
         apUpdate(['draft_id' => $draft->id, 'version' => 1, 'services' => [['description' => 'Cambio de aceite', 'cost' => 85000]]]);
         apMessage(AP_MECHANIC, 'eran 85 mil');
@@ -242,17 +242,20 @@ describe('captura y aprobación por WhatsApp', function () {
             ->and(apPreviews(AP_MECHANIC)->map(fn ($p) => apButtons($p)[0])->last())->toBe("wod:ok:{$draft->id}:2");
     });
 
-    it('sin pulsar Corregir, un mensaje no modifica la propuesta aunque la IA lo intente', function () {
+    it('con varias propuestas pendientes (ninguna en foco), sin pulsar Corregir un mensaje no modifica ninguna aunque la IA lo intente', function () {
         apPropose(['plate' => 'ABC123', 'services' => [['description' => 'Aceite']]]);
         apMessage(AP_MECHANIC, 'ABC123 aceite');
-        $draft = WorkOrderDraft::sole();
+        apPropose(['plate' => 'XYZ987', 'services' => [['description' => 'Frenos']]]);
+        apMessage(AP_MECHANIC, 'XYZ987 frenos');
+        [$draft, $other] = WorkOrderDraft::orderBy('id')->get()->all();
 
         $provider = apUpdate(['draft_id' => $draft->id, 'version' => 1, 'mileage' => 90000], 'Pulsa «Corregir» primero.');
         apMessage(AP_MECHANIC, 'ponle 90 mil km');
 
-        expect(apToolResults($provider)[0]['error']['code'])->toBe('correction_not_requested')
+        expect(apToolResults($provider)[0]['error']['code'])->toBe('not_in_focus')
             ->and($draft->fresh()->only(['version', 'status']))->toBe(['version' => 1, 'status' => WorkOrderDraft::PROPOSED])
-            ->and($draft->fresh()->data['mileage'])->toBeNull();
+            ->and($draft->fresh()->data['mileage'])->toBeNull()
+            ->and($other->fresh()->version)->toBe(1);
     });
 
     it('una corrección explícita modifica únicamente el borrador indicado', function () {
@@ -334,7 +337,7 @@ describe('captura y aprobación por WhatsApp', function () {
 
         expect(WorkOrder::count())->toBe(0)
             ->and($draft->fresh()->status)->toBe(WorkOrderDraft::REJECTED)
-            ->and(apLastReply(AP_MECHANIC))->toContain('cancelada o venció');
+            ->and(apLastReply(AP_MECHANIC))->toContain("La propuesta #{$draft->id} fue cancelada y no abrió ninguna orden");
     });
 
     it('reprocesar el mismo mensaje (mismo WAMID) no crea versiones ni reenvía la vista previa; aprobar dos veces no duplica', function () {
@@ -351,7 +354,7 @@ describe('captura y aprobación por WhatsApp', function () {
         apPress(AP_MECHANIC, "wod:ok:{$draft->id}:1", 'wamid.ok2');
 
         expect(WorkOrder::count())->toBe(1)
-            ->and(apLastReply(AP_MECHANIC))->toContain('ya estaba registrada');
+            ->and(apLastReply(AP_MECHANIC))->toContain('ya se usó para abrir la Orden #' . WorkOrder::sole()->id)->toContain('No se creó otra orden');
     });
 
     it('aprobaciones simultáneas de la misma propuesta crean una sola orden (referencia única)', function () {
@@ -460,7 +463,7 @@ describe('aprobación separada de la autorización del informe', function () {
         // Orden abierta: la declaración queda registrada, pero no se envía nada.
         expect(WorkOrderReportDelivery::count())->toBe(0)
             ->and(apSent(AP_CUSTOMER))->toHaveCount(0)
-            ->and(apLastReply(AP_MECHANIC))->toContain('autorización registrada')->toContain('sigue abierta');
+            ->and(apLastReply(AP_MECHANIC))->toContain('Autorización registrada')->toContain('el informe solo se envía cuando la orden esté finalizada');
 
         // Finalizar (botón explícito) ofrece «Enviar informe»; enviarlo es otra pulsación.
         apPress(AP_MECHANIC, "wof:y:{$order->id}:{$order->revision}");
@@ -594,7 +597,7 @@ describe('correcciones y cambio de teléfono', function () {
             ->and(WorkOrderReportDelivery::latest('id')->first()->only(['recipient_phone', 'status']))->toBe(['recipient_phone' => AP_NEW_CUSTOMER, 'status' => 'sent']);
     });
 
-    it('pulsar dos veces «Autorizó: enviar» no duplica la declaración ni el envío', function () {
+    it('pulsar dos veces «Autorizó el envío» no duplica la declaración ni el envío', function () {
         $order = $this->orders->updateCustomer($this->order, $this->actor, ['customer_phone' => AP_NEW_CUSTOMER]);
 
         apPress(AP_MECHANIC, "woa:yes:{$order->id}:" . AP_NEW_CUSTOMER);
@@ -1056,7 +1059,7 @@ describe('varias propuestas pendientes por mecánico', function () {
         // La IA intenta cambiar la otra propuesta: se rechaza y no cambia nada.
         $provider = apUpdate(['draft_id' => $b->id, 'version' => 1, 'services' => [['description' => 'Frenos', 'cost' => 60000]]]);
         apMessage(AP_MECHANIC, 'eran 60 mil');
-        expect(apToolResults($provider)[0]['error']['code'])->toBe('correction_not_requested')
+        expect(apToolResults($provider)[0]['error']['code'])->toBe('not_in_focus')
             ->and($b->fresh()->only(['status', 'version']))->toBe(['status' => WorkOrderDraft::PROPOSED, 'version' => 1]);
 
         // La propuesta en foco sí acepta la corrección.
@@ -1223,7 +1226,7 @@ describe('ciclo de vida tras registrar una propuesta', function () {
 
         expect($a->fresh()->work_order_id)->toBe($order->id)
             ->and($order->items)->toHaveCount(1)
-            ->and(apLastReply(AP_MECHANIC))->toContain("ya estaba registrada como la orden #{$order->id}");
+            ->and(apLastReply(AP_MECHANIC))->toContain("ya se usó para abrir la Orden #{$order->id}");
     });
 
     it('los botones antiguos de una propuesta registrada se rechazan sin alterar la orden', function () {
@@ -1235,10 +1238,10 @@ describe('ciclo de vida tras registrar una propuesta', function () {
         $snapshot = apOrderSnapshot($order);
 
         apPress(AP_MECHANIC, "wod:edit:{$a->id}:1");
-        expect(apLastReply(AP_MECHANIC))->toContain('ya fue aprobada, cancelada o venció');
+        expect(apLastReply(AP_MECHANIC))->toContain("La propuesta #{$a->id} ya se usó para abrir la Orden #{$order->id}");
 
         apPress(AP_MECHANIC, "wod:no:{$a->id}:1");
-        expect(apLastReply(AP_MECHANIC))->toContain('ya fue aprobada');
+        expect(apLastReply(AP_MECHANIC))->toContain('ya se usó para abrir la Orden')->toContain('Cancelar ya no aplica');
 
         expect($a->fresh()->status)->toBe(WorkOrderDraft::APPROVED)
             ->and($a->fresh()->work_order_id)->toBe($order->id)

@@ -343,12 +343,12 @@ it('el servicio de informes bloquea centralmente una orden abierta (envío y ree
     Http::assertNothingSent();
 });
 
-it('desde WhatsApp: «Autorizó: enviar», el botón de envío y la herramienta de la IA no envían con la orden abierta', function () {
+it('desde WhatsApp: «Autorizó el envío», el botón de envío y la herramienta de la IA no envían con la orden abierta', function () {
     $order = lcOpen(['services' => [['description' => 'Aceite']]]);
 
     lcPress(LC_MECHANIC, "woa:yes:{$order->id}:" . LC_CUSTOMER);
     expect($order->fresh()->report_authorization_id)->not->toBeNull()
-        ->and(lcSent(LC_MECHANIC)->where('type', 'text')->last()['text']['body'])->toContain('sigue abierta');
+        ->and(lcSent(LC_MECHANIC)->where('type', 'text')->last()['text']['body'])->toContain('el informe solo se envía cuando la orden esté finalizada');
 
     lcPress(LC_MECHANIC, WorkshopReportHandler::PREFIX . "s:{$order->id}:0:abcdefabcdef");
     expect(lcSent(LC_MECHANIC)->where('type', 'text')->last()['text']['body'])->toContain('sigue abierta');

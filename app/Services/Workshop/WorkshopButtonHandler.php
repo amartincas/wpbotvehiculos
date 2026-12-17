@@ -40,17 +40,22 @@ class WorkshopButtonHandler
         return $replyId !== null && (str_starts_with($replyId, WorkOrderDraftService::BUTTON_PREFIX) || str_starts_with($replyId, self::AUTH_PREFIX));
     }
 
-    /** Pide al mecánico, con botones, la declaración para el teléfono actual de la orden. */
-    public function sendAuthorizationPrompt(WorkOrder $order, string $managerPhone): bool
+    /**
+     * Pide al mecánico, con botones, la declaración para el teléfono actual
+     * de la orden. $reason (opcional) antepone por qué se pide (p. ej. el
+     * informe no se envió por falta de esta declaración).
+     */
+    public function sendAuthorizationPrompt(WorkOrder $order, string $managerPhone, ?string $reason = null): bool
     {
         $order->loadMissing('vehicle');
-        $body = "Orden #{$order->id} ({$order->vehicle->plate}). ¿El cliente autorizó recibir el informe de esta orden por WhatsApp en {$order->customer_phone}?\n"
-            . '«Autorizó: enviar» es una declaración del taller (no del cliente) y queda registrada con tu número y la fecha.';
+        $body = ($reason !== null ? "{$reason}\n" : '') . "Orden #{$order->id} ({$order->vehicle->plate}). ¿El cliente autorizó recibir el informe de esta orden por WhatsApp en {$order->customer_phone}?\n"
+            . '«Autorizó el envío» es una declaración del taller (no del cliente) y queda registrada con tu número y la fecha.'
+            . ($order->isOpen() ? ' Declararlo no envía nada: el informe solo se envía cuando la orden esté finalizada.' : '');
 
         $message = $this->save(ConversationContext::workshop($order->store_id), $managerPhone, 'assistant', $body);
 
         return WhatsAppService::sendButtons($managerPhone, $body, [
-            self::AUTH_PREFIX . "yes:{$order->id}:{$order->customer_phone}" => 'Autorizó: enviar',
+            self::AUTH_PREFIX . "yes:{$order->id}:{$order->customer_phone}" => 'Autorizó el envío',
             self::AUTH_PREFIX . "no:{$order->id}:{$order->customer_phone}" => 'No enviar',
         ], $message->id);
     }
@@ -78,12 +83,13 @@ class WorkshopButtonHandler
         $this->save($context, $from, 'user', '[Botón] ' . $this->label($replyId));
 
         $reportPrompt = null;
+        $finalizePrompt = null;
 
         try {
             $followUp = null;
             $reply = $draftButton
                 ? $this->handleDraft($draft, $draftButton, $actor, $followUp)
-                : $this->handleAuthorization($order, $authButton, $actor, $wamid, $replyId, $reportPrompt);
+                : $this->handleAuthorization($order, $authButton, $actor, $wamid, $replyId, $reportPrompt, $finalizePrompt);
         } catch (WorkOrderException $e) {
             $reply = $e->getMessage();
 
@@ -112,6 +118,11 @@ class WorkshopButtonHandler
         if ($reportPrompt) {
             app(WorkshopReportHandler::class)->sendPrompt($reportPrompt, $from);
         }
+
+        // Autorizado con la orden abierta: siguiente paso real, finalizarla (con su resumen y botón).
+        if ($finalizePrompt) {
+            app(WorkOrderLifecycleHandler::class)->sendConfirmation($finalizePrompt, $from);
+        }
     }
 
     /** @throws WorkOrderException */
@@ -120,24 +131,23 @@ class WorkshopButtonHandler
         if ($button['action'] === WorkOrderDraftService::ACTION_REJECT) {
             $this->drafts->reject($draft, $button['version'], $actor);
 
-            return 'Propuesta cancelada. No se registró ninguna orden.';
+            return $this->drafts->proposalLabel($draft) . ' cancelada. No se registró ninguna orden.';
         }
 
         if ($button['action'] === WorkOrderDraftService::ACTION_CORRECT) {
             $draft = $this->drafts->startCorrection($draft, $button['version'], $actor);
 
-            return "Escribe qué quieres corregir de la propuesta {$this->drafts->describe($draft)}. Te enviaré una nueva vista previa para aprobar.";
+            return "Escribe qué quieres corregir de la {$this->drafts->describe($draft)}. Te enviaré una nueva vista previa para revisarla y abrir la orden.";
         }
 
         $decision = $this->drafts->approve($draft, $button['version'], $actor, $button['action'] === WorkOrderDraftService::ACTION_OPEN_ANOTHER);
         $order = $decision->order;
 
         if ($decision->code === DraftDecision::ALREADY_APPROVED) {
-            return "Esa propuesta ya estaba registrada como la orden #{$order?->id}. No se creó otra.";
+            return $this->drafts->closedMessage($decision->draft) . ' No se creó otra orden.';
         }
 
-        $text = "✅ Orden #{$order->id} abierta ({$order->vehicle->plate}). Queda abierta mientras dura la intervención; finalízala cuando termines. El informe solo se envía con la orden finalizada.
-";
+        $text = $this->drafts->openedMessage($decision->draft, $order) . "\nQueda abierta mientras dura la intervención; finalízala cuando termines. El informe solo se envía con la orden finalizada.\n";
 
         if (!$order->customer_phone) {
             return $text . 'Queda pendiente: la orden no tiene teléfono del cliente. Puedes agregarlo después por aquí.';
@@ -149,7 +159,7 @@ class WorkshopButtonHandler
     }
 
     /** @throws WorkOrderException */
-    private function handleAuthorization(?WorkOrder $order, array $button, WorkOrderActor $actor, ?string $wamid, string $replyId, ?WorkOrder &$reportPrompt = null): string
+    private function handleAuthorization(?WorkOrder $order, array $button, WorkOrderActor $actor, ?string $wamid, string $replyId, ?WorkOrder &$reportPrompt = null, ?WorkOrder &$finalizePrompt = null): string
     {
         if (!$order) {
             throw new WorkOrderException('not_found', 'Orden no encontrada.');
@@ -158,12 +168,33 @@ class WorkshopButtonHandler
         if ($button['action'] === 'no') {
             $this->orders->assertOwnOrder($order, $actor);
 
-            return "Entendido: el informe de la orden #{$order->id} no se enviará y queda pendiente.";
+            return "Entendido: el informe de la Orden #{$order->id} no se enviará y queda pendiente.";
         }
 
         // Pulsación repetida con la declaración vigente: no se duplica.
         if (!($this->reports->isAuthorized($order) && $order->customer_phone === $button['phone'])) {
             $order = $this->orders->declareReportAuthorization($order, $actor, ReportAuthorizationEvidence::whatsappButton($wamid, $replyId), $button['phone']);
+        }
+
+        // Orden abierta: autorizar NO es enviar. Solo queda la declaración; no
+        // se crea ninguna entrega. Al finalizar se ofrece el envío.
+        if ($order->isOpen()) {
+            $order->loadMissing('items');
+
+            // Con un impedimento real (p. ej. el cliente revocó las
+            // comunicaciones) no se promete el envío al finalizar.
+            if ($problem = $this->reports->authorizationProblem($order)) {
+                return "Orden #{$order->id}: autorización registrada como declaración del taller, pero el informe no se podrá enviar: {$problem} No se envió nada.";
+            }
+
+            if ($order->items->isNotEmpty()) {
+                $finalizePrompt = $order;
+            }
+
+            return "✅ Autorización registrada para la Orden #{$order->id} (declaración del taller). No se envió nada: el informe solo se envía cuando la orden esté finalizada.\n"
+                . ($order->items->isNotEmpty()
+                    ? 'Cuando termines la intervención, finalízala con el botón «Finalizar» del resumen y te ofreceré enviar el informe.'
+                    : 'La orden aún no tiene trabajos: agrégalos y, al terminar, pide finalizarla; entonces te ofreceré enviar el informe.');
         }
 
         // Clave por pulsación: repetir el mismo botón no crea otra entrega.
@@ -183,7 +214,7 @@ class WorkshopButtonHandler
             'another' => 'Abrir otra',
             'edit' => 'Corregir',
             'no' => str_starts_with($replyId, self::AUTH_PREFIX) ? 'No enviar' : 'Cancelar',
-            'yes' => 'Autorizó: enviar',
+            'yes' => 'Autorizó el envío',
             default => $replyId,
         };
     }

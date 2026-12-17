@@ -331,7 +331,7 @@ describe('enrutamiento', function () {
         rbPress(RB_OTHER, "woa:no:{$order->id}:573001112233");
 
         expect(WorkOrderDraft::withoutGlobalScope('store')->sole()->status)->toBe(WorkOrderDraft::APPROVED)
-            ->and(collect(rbTexts(RB_OTHER))->last())->toContain("el informe de la orden #{$order->id} no se enviará")
+            ->and(collect(rbTexts(RB_OTHER))->last())->toContain("el informe de la Orden #{$order->id} no se enviará")
             ->and(WhatsAppMessage::where('customer_phone', RB_OTHER)->where('context_key', 'guest')->exists())->toBeFalse()
             ->and($this->ai->calls)->toBe([]);
     });

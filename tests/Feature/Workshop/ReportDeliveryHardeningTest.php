@@ -536,7 +536,7 @@ it('un botón con revisión antigua no envía y ofrece la acción vigente', func
         ->and(s1LastReportButton())->toStartWith("wor:s:{$order->id}:" . $order->fresh()->revision . ':');
 });
 
-it('repetir el botón «Autorizó: enviar» no crea otra entrega; tras enviarse ofrece reenviar', function () {
+it('repetir el botón «Autorizó el envío» no crea otra entrega; tras enviarse ofrece reenviar', function () {
     $order = s1Order();
     $id = "woa:yes:{$order->id}:{$order->customer_phone}";
 

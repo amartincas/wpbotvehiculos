@@ -224,6 +224,9 @@ describe('propietario', function () {
         expect(\App\Models\Conversation::where('customer_phone', OWNER)->value('context_key'))->toBe('owner')
             ->and(collect($orders)->pluck('services.0.description')->sort()->values()->all())->toBe(['Aceite en A', 'Frenos en B'])
             ->and(collect($orders)->pluck('workshop')->sort()->values()->all())->toBe(['Taller A', 'Taller B'])
+            // Órdenes aún abiertas: el estado va interpretado para no darlas por terminadas.
+            ->and(collect($orders)->pluck('status_label')->unique()->values()->all())->toBe(['Abierta'])
+            ->and($provider->calls[0]['messages'][0]['content'])->toContain('una orden «Abierta» es una intervención en curso')
             ->and($tools[1]['data']['vehicles'])->toBe([['plate' => 'ABC123', 'vehicle' => '']]);
     });
 

@@ -83,8 +83,10 @@ class WorkOrderDraftService
 
     /**
      * La única propuesta que acepta cambios por MENSAJE (WhatsApp): la que
-     * está en corrección o, si no hay ninguna, la más reciente si le faltan
-     * datos. Cualquier otra solo cambia con sus botones.
+     * está en corrección; si no hay, la más reciente si le faltan datos; si
+     * no, la propuesta con vista previa (proposed) solo cuando es la ÚNICA
+     * pendiente del mecánico (sin ambigüedad sobre cuál corrige). Cualquier
+     * otra solo cambia con sus botones.
      */
     public function focusFor(WorkOrderActor $actor): ?WorkOrderDraft
     {
@@ -94,9 +96,14 @@ class WorkOrderDraftService
             return $correcting;
         }
 
-        $latest = $this->activeFor($actor);
+        $pending = $this->activeQuery($actor)->latest('id')->limit(2)->get();
+        $latest = $pending->first();
 
-        return $latest?->status === WorkOrderDraft::COLLECTING ? $latest : null;
+        return match (true) {
+            $latest?->status === WorkOrderDraft::COLLECTING => $latest,
+            $latest?->status === WorkOrderDraft::PROPOSED && $pending->count() === 1 => $latest,
+            default => null,
+        };
     }
 
     /**
@@ -166,11 +173,15 @@ class WorkOrderDraftService
 
     /**
      * Cambia los datos de UN borrador identificado por id y versión vigente.
-     * Por WhatsApp solo se acepta si:
-     * - está en corrección (el mecánico pulsó «Corregir»): cualquier dato, o
+     * Por WhatsApp solo se acepta en la propuesta EN FOCO (focusFor) si:
+     * - está en corrección (el mecánico pulsó «Corregir») o con vista previa
+     *   y es la única pendiente (corrección por mensaje): cualquier dato, o
      * - el sistema pidió datos (collecting): SOLO los obligatorios que faltan
-     *   o los inválidos (ver requestedFields); ni opcionales no pedidos ni
-     *   trabajos nuevos o distintos a los capturados.
+     *   o los inválidos (ver requestedFields), más el nombre del cliente
+     *   cuando se pidió el teléfono (dato relacionado); ni opcionales no
+     *   pedidos ni trabajos nuevos o distintos a los capturados.
+     * Cada cambio genera una versión nueva y una vista previa nueva: la
+     * orden se sigue abriendo solo con su botón.
      * Por el panel, el formulario del borrador es la acción explícita.
      *
      * @throws WorkOrderException
@@ -182,7 +193,7 @@ class WorkOrderDraftService
             $this->assertCurrent($draft, $version);
 
             $allowed = $actor->isWhatsapp()
-                ? [WorkOrderDraft::COLLECTING, WorkOrderDraft::CORRECTING]
+                ? [WorkOrderDraft::COLLECTING, WorkOrderDraft::PROPOSED, WorkOrderDraft::CORRECTING]
                 : [WorkOrderDraft::COLLECTING, WorkOrderDraft::PROPOSED];
 
             if (!in_array($draft->status, $allowed, true)) {
@@ -192,7 +203,7 @@ class WorkOrderDraftService
             // Por mensaje solo cambia la propuesta en foco: un mensaje no
             // termina en otra de las pendientes.
             if ($actor->isWhatsapp() && $this->focusFor($actor)?->id !== $draft->id) {
-                throw new WorkOrderException('not_in_focus', 'Esa propuesta no está esperando datos por mensaje. Para corregirla pulsa «Corregir» en su vista previa; si es otra orden, se registra como una propuesta nueva.');
+                throw new WorkOrderException('not_in_focus', 'Hay varias propuestas pendientes y no se puede saber a cuál se refiere el cambio. No se cambió nada: pregunta al mecánico cuál y pídele pulsar «Corregir» en ESA vista previa; si es otra orden, se registra como una propuesta nueva.');
             }
 
             $changes = array_intersect_key($changes, array_flip(WorkOrderService::FIELDS));
@@ -259,11 +270,11 @@ class WorkOrderDraftService
                 return $draft;
             }
             if ($draft->status === WorkOrderDraft::APPROVED) {
-                throw new WorkOrderException('already_approved', 'Esa propuesta ya fue aprobada; la orden existe.');
+                throw new WorkOrderException('already_approved', $this->closedMessage($draft) . ' Cancelar ya no aplica.');
             }
             // Cancelar no exige la versión vigente (no escribe datos).
             if ($version !== null && !$draft->isActive()) {
-                throw new WorkOrderException('draft_closed', 'Esa propuesta venció.');
+                throw new WorkOrderException('draft_closed', $this->closedMessage($draft));
             }
 
             $draft->forceFill(['status' => WorkOrderDraft::REJECTED, 'decided_at' => now()])->save();
@@ -281,7 +292,7 @@ class WorkOrderDraftService
         $money = fn ($v) => '$' . number_format((float) $v, 0, ',', '.');
         $vehicle = trim(implode(' ', array_filter([$d['brand'] ?? null, $d['model'] ?? null, $d['year'] ?? null])));
 
-        $lines = ["📋 *Vista previa de la orden* (propuesta {$draft->id}, versión {$draft->version})"];
+        $lines = ["📋 *" . $this->proposalLabel($draft) . "* · versión {$draft->version} — Vista previa (todavía NO es una orden)"];
         $lines[] = 'Placa: ' . ($d['plate'] ?? '—') . ($vehicle !== '' ? " ({$vehicle})" : '');
         $lines[] = 'Fecha: ' . $d['service_date'];
         $lines[] = 'Kilometraje: ' . (isset($d['mileage']) ? number_format($d['mileage'], 0, ',', '.') . ' km' : '—');
@@ -350,7 +361,7 @@ class WorkOrderDraftService
     /**
      * Envía al mecánico (WhatsApp) la vista previa vigente con sus botones y
      * la guarda en el historial del taller. No cambia el borrador.
-     * - proposed / correcting: Aprobar, Corregir, Cancelar.
+     * - proposed / correcting: Abrir orden (o Abrir otra), Corregir, Cancelar.
      * - collecting: qué datos faltan y solo «Cancelar».
      * Si el texto no cabe en un mensaje interactivo va en dos partes; si la
      * primera falla no se envían los botones (no se aprueba sin ver los
@@ -366,10 +377,12 @@ class WorkOrderDraftService
 Envíame solo ese dato o pulsa «Cancelar» si es otra orden.";
             $buttons = [$id => 'Cancelar'];
         } else {
-            $question = "¿Abrir esta orden?
-«Abrir orden» la deja ABIERTA mientras dura la intervención; se finaliza después, de forma explícita. El informe al cliente solo se envía con la orden finalizada.
-«Corregir» te pedirá el cambio y generará una nueva versión.";
             $buttons = $this->buttons($draft);
+            // El texto nombra el botón real: «Abrir orden» o «Abrir otra».
+            $open = array_values($buttons)[0];
+            $question = "¿Abrir esta orden?
+«{$open}» la deja ABIERTA mientras dura la intervención; se finaliza después, de forma explícita. El informe al cliente solo se envía con la orden finalizada.
+Para cambiar algo, escríbeme la corrección o pulsa «Corregir» (si tienes varias propuestas pendientes, usa «Corregir» en esta): se genera una versión nueva.";
         }
 
         $context = ConversationContext::workshop($draft->store_id);
@@ -406,10 +419,37 @@ Envíame solo ese dato o pulsa «Cancelar» si es otra orden.";
         return false;
     }
 
-    /** Resumen corto para mensajes: "#12 v2, placa ABC123". */
+    /*
+     * Nombres de los dos registros (H-08), redactados solo aquí: una
+     * propuesta es «Propuesta #X» (todavía no es una orden) y, al abrirse,
+     * pasa a ser la «Orden #Y» (work_order_id del borrador; la orden guarda
+     * source_reference draft:X).
+     */
+
+    /** "Propuesta #12". */
+    public function proposalLabel(WorkOrderDraft $draft): string
+    {
+        return "Propuesta #{$draft->id}";
+    }
+
+    /** "Orden #45 (ABC123)". */
+    public function orderLabel(\App\Models\WorkOrder $order): string
+    {
+        $order->loadMissing('vehicle');
+
+        return "Orden #{$order->id} ({$order->vehicle->plate})";
+    }
+
+    /** Propuesta abierta: el vínculo propuesta → orden, explícito. */
+    public function openedMessage(WorkOrderDraft $draft, \App\Models\WorkOrder $order): string
+    {
+        return "✅ La {$this->proposalLabel($draft)} abrió la {$this->orderLabel($order)}. Desde ahora es la Orden #{$order->id}: úsala para agregar o cambiar trabajos y para finalizarla.";
+    }
+
+    /** Resumen corto para mensajes: "Propuesta #12 (versión 2, placa ABC123)". */
     public function describe(WorkOrderDraft $draft): string
     {
-        return "#{$draft->id} versión {$draft->version}" . (filled($draft->data['plate'] ?? null) ? ", placa {$draft->data['plate']}" : '');
+        return $this->proposalLabel($draft) . " (versión {$draft->version}" . (filled($draft->data['plate'] ?? null) ? ", placa {$draft->data['plate']}" : '') . ')';
     }
 
     /** @return array{action: string, draft_id: int, version: int}|null */
@@ -451,6 +491,12 @@ Envíame solo ese dato o pulsa «Cancelar» si es otra orden.";
     private function assertOnlyRequested(WorkOrderDraft $draft, WorkOrderActor $actor, array $changes, array $newData): void
     {
         $requested = $this->requestedFields($draft, $actor->store);
+
+        // Nombre y teléfono del cliente son datos relacionados: si se pidió
+        // el teléfono, el nombre puede acompañarlo.
+        if (in_array('customer_phone', $requested, true)) {
+            $requested[] = 'customer_name';
+        }
 
         // Solo cuentan los campos enviados cuyo valor normalizado cambia. Se
         // compara la forma JSON: lo guardado vuelve de la columna json con
@@ -522,11 +568,27 @@ Envíame solo ese dato o pulsa «Cancelar» si es otra orden.";
         return $draft;
     }
 
+    /**
+     * Qué pasó con una propuesta que ya no está vigente y qué hacer ahora
+     * (aprobada → su orden; cancelada; vencida). Solo describe el estado.
+     */
+    public function closedMessage(WorkOrderDraft $draft): string
+    {
+        $draft->loadMissing('workOrder.vehicle');
+
+        return match (true) {
+            $draft->status === WorkOrderDraft::APPROVED => "La propuesta #{$draft->id} ya se usó para abrir la Orden #{$draft->work_order_id}"
+                . ($draft->workOrder?->vehicle ? " ({$draft->workOrder->vehicle->plate})" : '') . '. No se cambió nada: si necesitas cambiar trabajos, pídelo sobre la Orden #' . $draft->work_order_id . '.',
+            $draft->status === WorkOrderDraft::REJECTED => "La propuesta #{$draft->id} fue cancelada y no abrió ninguna orden. Si quieres registrar ese trabajo, envía de nuevo la placa y los trabajos y te preparo una propuesta nueva.",
+            default => "La propuesta #{$draft->id} venció sin abrirse (las propuestas duran " . WorkOrderDraft::TTL_HOURS . ' horas) y no se registró ninguna orden. Envía de nuevo la placa y los trabajos y te preparo una propuesta nueva.',
+        };
+    }
+
     /** @throws WorkOrderException */
     private function assertCurrent(WorkOrderDraft $draft, int $version): void
     {
         if (!$draft->isActive()) {
-            throw new WorkOrderException('draft_closed', 'Esa propuesta ya fue aprobada, cancelada o venció.');
+            throw new WorkOrderException('draft_closed', $this->closedMessage($draft));
         }
 
         if ($version !== $draft->version) {

@@ -228,6 +228,9 @@ class WorkOrderReportService
         return $this->authorizationProblem($order) === null;
     }
 
+    /** Motivo que se resuelve con los botones de autorización (falta la declaración del taller). */
+    public const MISSING_DECLARATION = 'Falta que el taller confirme que el cliente autorizó recibir el informe en este número.';
+
     /**
      * null si está autorizada; si no, el motivo (texto para el taller).
      *
@@ -245,7 +248,7 @@ class WorkOrderReportService
         $declaration = $order->report_authorization_id ? WorkOrderReportAuthorization::find($order->report_authorization_id) : null;
 
         if (!$declaration || $declaration->work_order_id !== $order->id || Phone::reportRecipient($declaration->customer_phone) !== $recipient) {
-            return 'Falta que el taller confirme que el cliente autorizó recibir el informe en este número.';
+            return self::MISSING_DECLARATION;
         }
 
         $contactId = $lockedContact?->id ?? Contact::where('phone', $recipient)->value('id');

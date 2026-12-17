@@ -90,7 +90,7 @@ class WorkOrderLifecycleHandler
 
         $this->sendConfirmation($order, $phone);
 
-        return ['status' => 'confirmation_sent', 'message' => "Se envió al mecánico el resumen de la orden #{$order->id} con el botón «Finalizar». NO está finalizada hasta que lo pulse."];
+        return ['status' => 'confirmation_sent', 'order_id' => $order->id, 'message' => "Se envió al mecánico el resumen de la orden #{$order->id} con el botón «Finalizar». NO está finalizada hasta que lo pulse."];
     }
 
     public function handle(string $from, string $replyId, ?string $wamid): void

@@ -197,6 +197,93 @@ class WorkOrderPhotoHandler
             . ($open->count() > $shown->count() ? " Se muestran las {$shown->count()} más antiguas." : ''), 'Elegir orden', $rows);
     }
 
+    /**
+     * El mecánico dice de qué placa son las fotos que YA envió (p. ej. «asocia
+     * estas fotos a HSZ039»): se usan las fotos pendientes existentes, sin
+     * pedir reenviarlas. «Estas» = el último envío pendiente de ESE gestor;
+     * nunca fotos de otro gestor. Si ese envío ya está identificado con otra
+     * placa (texto de la foto o botón), no se cambia. Si ese envío no tiene
+     * placa y el gestor tiene otros envíos pendientes sin placa, se le pide
+     * elegir el envío (botón existente «otro vehículo» por envío). Solo entonces se registra la placa como
+     * identificación (con trazabilidad) y se envía la confirmación con
+     * botones. Nunca asocia.
+     *
+     * @throws WorkOrderException
+     */
+    public function offerPendingForPlate(StoreManager $manager, string $plate, string $phone): array
+    {
+        $context = ConversationContext::workshop($manager->store_id);
+        $plate = Vehicle::normalizePlate($plate);
+
+        if (!Vehicle::isValidPlate($plate)) {
+            throw new WorkOrderException('invalid_plate', 'La placa indicada no es válida: pide al mecánico que la confirme. No se cambió nada.');
+        }
+
+        // Envíos pendientes del gestor (la foto más reciente de cada uno), más recientes primero.
+        $batches = WorkOrderPhoto::withoutGlobalScope('store')
+            ->where('store_id', $manager->store_id)
+            ->where('status', WorkOrderPhoto::STATUS_PENDING)
+            ->where('sender_phone', $manager->phone)
+            ->orderByDesc('id')
+            ->get()
+            ->unique(fn (WorkOrderPhoto $p) => $p->batch_id ?? "p{$p->id}")
+            ->values();
+
+        $anchor = $batches->first();
+
+        if (!$anchor) {
+            if ($this->photos->pending($manager->store)->isNotEmpty()) {
+                $this->sendPendingList($manager, $phone);
+
+                return ['status' => 'list_sent', 'message' => "Este mecánico no tiene fotos pendientes enviadas por él; se le envió la lista de pendientes del taller para que elija. No asocies nada."];
+            }
+
+            $this->reply($context, $phone, "No hay fotos pendientes en el taller para asociar a {$plate}. Envía las fotos como imagen con la placa en el texto de la foto.");
+
+            return ['status' => 'none', 'message' => 'No hay fotos pendientes; el sistema ya se lo dijo al mecánico.'];
+        }
+
+        $photos = $this->photos->scopePhotos($anchor, WorkOrderPhotoService::SCOPE_BATCH);
+
+        // Su último envío ya está identificado con OTRA placa: no se cambia por un mensaje.
+        if ($anchor->plate !== null && $anchor->plate !== $plate) {
+            $this->reply($context, $phone, '📷 ' . $this->label($photos) . " (tu último envío pendiente) ya " . ($photos->count() === 1 ? 'está identificada' : 'están identificadas') . " como {$anchor->plate}, no como {$plate}. No se cambió nada."
+                . " Si de verdad son de {$plate}, escribe «fotos pendientes», elige la foto y pulsa «Es otro vehículo».");
+
+            return ['status' => 'plate_conflict', 'message' => "El último envío del mecánico ya está identificado como {$anchor->plate}; no se cambió nada y el sistema ya se lo explicó."];
+        }
+
+        // Varios envíos pendientes sin identificar que podrían ser «estas»: elige el mecánico.
+        $candidates = $batches->filter(fn (WorkOrderPhoto $p) => $p->plate === null)->values();
+
+        if ($anchor->plate === null && $candidates->count() > 1) {
+            $tz = $manager->store->localTimezone();
+            $rows = [];
+            foreach ($candidates->take(WhatsAppService::MAX_LIST_ROWS) as $last) {
+                $sent = $this->photos->scopePhotos($last, WorkOrderPhotoService::SCOPE_BATCH);
+                $rows[self::PREFIX . "x:{$last->id}:" . WorkOrderPhotoService::SCOPE_BATCH] = $this->label($sent) . ' · ' . $last->created_at->setTimezone($tz)->format('d/m H:i');
+            }
+
+            $this->list($context, $phone, "Tienes {$candidates->count()} envíos de fotos pendientes y no sé cuál es de {$plate}, así que no cambié nada. Elige el envío y luego el vehículo; nada se asocia sin tu confirmación.", 'Elegir envío', $rows);
+
+            return ['status' => 'ambiguous', 'message' => 'El mecánico tiene varios envíos pendientes: se le envió la lista para que elija. No se cambió ni asoció nada.'];
+        }
+
+        $open = $this->queries->openOrders($manager->store, $plate);
+
+        if ($open->isEmpty()) {
+            $this->reply($context, $phone, '📷 ' . $this->label($photos) . ': ' . ($photos->count() === 1 ? 'sigue pendiente' : 'siguen pendientes')
+                . ", porque no hay órdenes abiertas de {$plate} en el taller. No hace falta reenviarlas: cuando abras la orden, escribe «fotos pendientes» para asociarlas. Si la placa no es {$plate}, dime cuál es.");
+
+            return ['status' => 'no_open_order', 'message' => "No hay órdenes abiertas de {$plate}; las fotos siguen pendientes y el sistema ya se lo explicó al mecánico."];
+        }
+
+        $this->photos->setPlate($anchor->id, $open->first()->vehicle_id, WorkOrderPhotoService::SCOPE_BATCH, $manager);
+        $this->prompt($anchor->fresh(), $phone, WorkOrderPhotoService::SCOPE_BATCH);
+
+        return ['status' => 'confirmation_sent', 'message' => "Se envió al mecánico la confirmación para asociar sus fotos pendientes a la orden abierta de {$plate} (o la lista si hay varias). NO están asociadas hasta que pulse el botón."];
+    }
+
     /** Lista de fotos pendientes del taller (cualquier gestor activo). */
     public function sendPendingList(StoreManager $manager, string $phone): array
     {

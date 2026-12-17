@@ -68,13 +68,25 @@ class ConversationAgent
         $notice = $tools?->finish();
 
         if ($notice !== null) {
-            return new AgentReply(trim($reply->text . "\n\n" . $notice), $reply->toolCalls, $reply->provider);
+            $text = $tools instanceof WorkshopTools ? str_replace(WorkshopTools::SEPARATE_ANSWER, '', $reply->text) : $reply->text;
+
+            return new AgentReply(trim($text . "\n\n" . $notice), $reply->toolCalls, $reply->provider);
         }
 
         // La tool ya entregó la respuesta (p. ej. la vista previa con botones):
-        // el texto de la IA no se envía.
+        // el texto de la IA no se envía, salvo (taller) la respuesta marcada a
+        // OTRA pregunta del mismo mensaje.
         if ($tools instanceof DeliversOwnReply && $tools->deliveredOwnReply()) {
-            return new AgentReply($reply->text, $reply->toolCalls, $reply->provider, silent: true);
+            $separate = $tools instanceof WorkshopTools ? $tools->separateAnswer($reply->text) : null;
+
+            return $separate !== null
+                ? new AgentReply($separate, $reply->toolCalls, $reply->provider)
+                : new AgentReply($reply->text, $reply->toolCalls, $reply->provider, silent: true);
+        }
+
+        // Sin mensaje del sistema la marca no aplica: nunca se envía literal.
+        if ($tools instanceof WorkshopTools && str_contains($reply->text, WorkshopTools::SEPARATE_ANSWER)) {
+            return new AgentReply(trim(str_replace(WorkshopTools::SEPARATE_ANSWER, '', $reply->text)), $reply->toolCalls, $reply->provider);
         }
 
         return $reply;
