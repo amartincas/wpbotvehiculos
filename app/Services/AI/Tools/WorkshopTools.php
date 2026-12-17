@@ -199,10 +199,10 @@ class WorkshopTools implements AgentTools, DeliversOwnReply
                     'plate' => ['type' => 'string', 'description' => 'Placa, si no dijo el número de orden.'],
                 ],
             ]),
-            ToolResult::fn(self::FIND_WORK_ORDERS, 'Consulta órdenes registradas por ESTE taller (más recientes primero por fecha de servicio). Los filtros son opcionales y se aplican todos juntos. Devuelve una página de órdenes y, calculado sobre TODAS las coincidencias: count, total_sum (suma de los costos conocidos), total_is_partial, orders_without_cost, orders_with_partial_cost, has_more y next_offset; con placa, también last_mileage. Para contar o sumar usa count y total_sum, nunca sumes tú. total_sum null significa que no hay costos registrados, NO que el total sea $0. Si total_is_partial es true, el total NO es la facturación completa: dilo. Si has_more es true hay más órdenes: pide la siguiente página con offset=next_offset. last_mileage es el último kilometraje de todo el historial del vehículo en este taller, sin importar los demás filtros. «Atendidas» = date_basis service_date; «registradas» = created_at.', [
+            ToolResult::fn(self::FIND_WORK_ORDERS, 'Consulta órdenes registradas por ESTE taller (más recientes primero por fecha de servicio). ALCANCE: sin plate ni order_id consulta TODO el taller; así se responden las preguntas generales («¿qué órdenes tenemos abiertas?», «¿cuántas hay pendientes?», «¿qué se atendió hoy?»), aunque antes se haya hablado de un vehículo: nunca heredes una placa anterior en ellas. El resultado trae scope, el alcance realmente aplicado («Todo el taller», «Vehículo ABC123» u «Orden #N»): comunícalo en tu respuesta. Los filtros son opcionales y se aplican todos juntos. Devuelve una página de órdenes y, calculado sobre TODAS las coincidencias: count, total_sum (suma de los costos conocidos), total_is_partial, orders_without_cost, orders_with_partial_cost, has_more y next_offset; con placa, también last_mileage. Para contar o sumar usa count y total_sum, nunca sumes tú. total_sum null significa que no hay costos registrados, NO que el total sea $0. Si total_is_partial es true, el total NO es la facturación completa: dilo. Si has_more es true hay más órdenes: pide la siguiente página con offset=next_offset. last_mileage es el último kilometraje de todo el historial del vehículo en este taller, sin importar los demás filtros. «Atendidas» = date_basis service_date; «registradas» = created_at.', [
                 'type' => 'object',
                 'properties' => [
-                    'plate' => ['type' => 'string', 'description' => 'Placa del vehículo.'],
+                    'plate' => ['type' => 'string', 'description' => 'Placa del vehículo. Envíala SOLO si el mecánico pide un vehículo concreto («¿y HSZ039?») o se refiere inequívocamente a uno ya mencionado («esa», «ese carro»). En una pregunta general, nunca la tomes de mensajes anteriores ni de una propuesta pendiente.'],
                     'order_id' => ['type' => 'integer', 'description' => 'Número de orden.'],
                     'status' => ['type' => 'string', 'enum' => array_keys(WorkOrder::STATUSES), 'description' => 'open = abiertas (intervención en curso); finalized = finalizadas.'],
                     'customer' => ['type' => 'string', 'description' => 'Nombre del cliente (coincidencia parcial, mínimo 3 letras) o teléfono: con 10 o más dígitos se acepta con o sin código de país; con 7 a 9 dígitos solo coincide el número exacto.'],
@@ -235,8 +235,10 @@ class WorkshopTools implements AgentTools, DeliversOwnReply
 - Para órdenes ya registradas: set_work_order_customer (teléfono/nombre), request_report_authorization y send_work_order_report. Un informe ya enviado solo se reenvía si el mecánico lo pide: usa send_work_order_report con resend=true (envía el botón; el mecánico confirma).
 - report_status «unknown» significa que no se sabe si el cliente recibió el informe: dilo así, no afirmes que llegó ni que falló, y nunca lo reintentes por tu cuenta.
 - Solo puedes consultar órdenes de este taller.
-- Ante CUALQUIER pregunta sobre órdenes, trabajos, historial, kilometraje o totales, llama find_work_orders en ESTE turno, aunque en la conversación ya haya una respuesta anterior: los datos cambian y la placa puede ser otra. Nunca afirmes que no hay órdenes sin haber consultado.
-- Si la consulta no encuentra órdenes, di qué placa (o filtro) buscaste y pide al mecánico que la confirme: una placa dictada por audio puede transcribirse mal.
+- Ante CUALQUIER pregunta sobre órdenes, trabajos, historial, kilometraje o totales, llama find_work_orders en ESTE turno, aunque en la conversación ya haya una respuesta anterior: los datos cambian. Nunca afirmes que no hay órdenes sin haber consultado.
+- Alcance de la consulta: una pregunta GENERAL («¿qué órdenes tenemos abiertas?», «¿cuántas hay pendientes?», «¿qué se atendió hoy?») es de TODO el taller: llama find_work_orders SIN plate ni order_id, aunque antes se haya hablado de un vehículo o haya propuestas pendientes de alguna placa. Usa plate solo si el mecánico pide un vehículo concreto o se refiere inequívocamente a uno ya mencionado («esa», «ese carro»).
+- Al responder una consulta, indica su alcance con el valor de scope, tal cual («Todo el taller», «Vehículo ABC123» u «Orden #N»).
+- Si la consulta no encuentra órdenes y buscaste por placa (scope «Vehículo …»), di qué placa (o filtro) buscaste y pide al mecánico que la confirme: una placa dictada por audio puede transcribirse mal. Si buscaste por número de orden (scope «Orden #N»), di que esa orden no se encontró en el taller. Si la consulta era de todo el taller, di que no hay órdenes en el taller con esos filtros y no pidas confirmar ninguna placa.
 - No repitas como tuyos los mensajes que el sistema envía al pulsar botones. Una orden FINALIZADA no admite cambios por este medio (solo su teléfono o nombre de cliente con set_work_order_customer): si lo piden, explícalo.
 
 ### NOMBRES Y RESULTADOS
@@ -804,6 +806,12 @@ TXT;
     {
         $result = $this->queries->search($this->actor->store, $args);
         $result['orders'] = $result['orders']->map(fn (WorkOrder $o) => $this->summary($o))->all();
+        // H-16: alcance REAL, según los filtros que el backend aplicó.
+        $result['scope'] = match (true) {
+            isset($result['filters']['order_id']) => "Orden #{$result['filters']['order_id']}",
+            isset($result['filters']['plate']) => "Vehículo {$result['filters']['plate']}",
+            default => 'Todo el taller',
+        };
 
         if ($result['last_mileage'] === null && !isset($result['filters']['plate'])) {
             unset($result['last_mileage']);
