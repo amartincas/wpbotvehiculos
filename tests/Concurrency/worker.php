@@ -138,6 +138,63 @@ try {
 
             return ['code' => 'stored', 'photo_id' => $photo->id];
         })(),
+        // ── Módulo del propietario ──
+        'owner_send' => (function () use ($args) {
+            $outcome = app(\App\Services\Owner\OwnerReminderService::class)->sendDue((int) $args['reminder_id'], (int) $args['version']);
+
+            return ['code' => $outcome, 'http' => count(Http::recorded())];
+        })(),
+        // La recuperación solo despacha: con la cola sync el job corre aquí mismo, como en el worker.
+        'owner_recover' => (function () {
+            config(['queue.default' => 'sync']);
+            $ids = app(\App\Services\Owner\OwnerReminderService::class)->recoverDue();
+
+            return ['code' => $ids === [] ? 'none' : 'dispatched', 'http' => count(Http::recorded())];
+        })(),
+        // Gancho real del worker con la caché de base de datos (compartida entre procesos).
+        'owner_recover_worker' => (function () {
+            config(['queue.default' => 'sync', 'cache.default' => 'database']);
+            $ids = app(\App\Services\Owner\OwnerReminderService::class)->recoverFromWorker();
+
+            return ['code' => $ids === null ? 'skipped' : 'ran', 'http' => count(Http::recorded())];
+        })(),
+        'owner_cancel' => (function () use ($args) {
+            try {
+                app(\App\Services\Owner\OwnerReminderService::class)->cancel(\App\Models\Contact::findOrFail($args['owner_id']), (int) $args['reminder_id'], (int) $args['version'], 'cc');
+            } catch (\App\Services\Owner\OwnerException $e) {
+                return ['code' => $e->errorCode];
+            }
+
+            return ['code' => 'cancelled'];
+        })(),
+        'owner_unlink' => (function () use ($args) {
+            try {
+                app(\App\Services\Owner\OwnerVehicleService::class)->unlink(\App\Models\Contact::findOrFail($args['owner_id']), $args['plate'], 'cc');
+            } catch (\App\Services\Owner\OwnerException $e) {
+                return ['code' => $e->errorCode];
+            }
+
+            return ['code' => 'unlinked'];
+        })(),
+        'owner_decide' => (function () use ($args) {
+            $reply = app(\App\Services\Owner\OwnerDraftService::class)->decide(\App\Models\Contact::findOrFail($args['owner_id']), \App\Services\Owner\OwnerDraftService::parseButton($args['button']), $args['wamid'] ?? null);
+
+            return ['code' => str_starts_with($reply, '✅') ? 'applied' : $reply];
+        })(),
+        'owner_propose' => (function () use ($args) {
+            $draft = app(\App\Services\Owner\OwnerDraftService::class)->propose(\App\Models\Contact::findOrFail($args['owner_id']), $args['kind'], $args['data'], $args['message_id']);
+
+            return ['code' => $draft->status, 'draft_id' => $draft->id];
+        })(),
+        'owner_record_update' => (function () use ($args) {
+            try {
+                $record = app(\App\Services\Owner\MaintenanceRecordService::class)->update(\App\Models\Contact::findOrFail($args['owner_id']), (int) $args['record_id'], (int) $args['revision'], $args['changes'], 'cc');
+            } catch (\App\Services\Owner\OwnerException $e) {
+                return ['code' => $e->errorCode];
+            }
+
+            return ['code' => 'updated', 'revision' => $record->revision];
+        })(),
         'migrate' => (function () {
             $code = \Illuminate\Support\Facades\Artisan::call('migrate', ['--force' => true]);
 

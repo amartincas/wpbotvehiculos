@@ -199,6 +199,22 @@ class ProcessWhatsAppMessage implements ShouldQueue
                 return;
             }
 
+            // Botones del propietario (confirmar / cancelar sus propuestas):
+            // sin IA. El handler re-autoriza al propietario en cada pulsación.
+            if (\App\Services\Owner\OwnerButtonHandler::handles($this->replyId)) {
+                app(\App\Services\Owner\OwnerButtonHandler::class)->handle($this->from, $this->replyId, $this->phoneId);
+
+                return;
+            }
+
+            // Registro como propietario (consentimiento con botón): sin IA,
+            // siempre del número que pulsa.
+            if (\App\Services\Owner\OwnerRegistrationService::handles($this->replyId)) {
+                app(\App\Services\Owner\OwnerRegistrationService::class)->handle($this->from, $this->replyId, $this->phoneId);
+
+                return;
+            }
+
             // Botones del registro de talleres: acción explícita, sin IA,
             // sobre el borrador de la sesión del remitente.
             if (RegistrationButtonHandler::handles($this->replyId)) {
@@ -359,6 +375,14 @@ class ProcessWhatsAppMessage implements ShouldQueue
         // «Confirmar» (u otra opción) ESCRITO con una vista previa de registro
         // vigente: no confirma nada; se reenvía la vista previa con sus botones.
         if ($context->type === ConversationContext::GUEST && app(RegistrationButtonHandler::class)->answerTypedChoice($this->from, $body)) {
+            return;
+        }
+
+        // «registrarme como propietario»: desde cualquier perfil (también el
+        // personal de un taller), sin IA. Solo envía el consentimiento con botones.
+        if (\App\Services\Owner\OwnerRegistrationService::isCommand($body)) {
+            app(\App\Services\Owner\OwnerRegistrationService::class)->offer($this->from, $context);
+
             return;
         }
 

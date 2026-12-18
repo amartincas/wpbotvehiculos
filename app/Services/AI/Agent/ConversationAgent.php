@@ -14,7 +14,6 @@ use App\Services\AI\Tools\WorkshopTools;
 use App\Services\Conversations\ConversationContext;
 use App\Services\Registration\RegistrationButtonHandler;
 use App\Services\Registration\WorkshopRegistrationService;
-use App\Services\Workshop\OwnerHistoryService;
 use App\Services\Workshop\WorkOrderDraftService;
 use App\Services\Workshop\WorkOrderReportService;
 use App\Services\Workshop\WorkshopButtonHandler;
@@ -147,7 +146,8 @@ class ConversationAgent
         if ($context->type === ConversationContext::OWNER) {
             $owner = Contact::where('phone', Phone::normalize($phone))->first();
 
-            return $owner?->isRegisteredOwner() ? new OwnerTools($owner, app(OwnerHistoryService::class)) : null;
+            // El acceso (registro + modo open/subscription) se vuelve a validar en cada tool.
+            return $owner?->isRegisteredOwner() ? app()->makeWith(OwnerTools::class, ['owner' => $owner, 'messageId' => $messageId]) : null;
         }
 
         if ($context->type === ConversationContext::GUEST) {

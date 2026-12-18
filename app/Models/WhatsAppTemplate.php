@@ -33,6 +33,7 @@ class WhatsAppTemplate extends Model
     public const PURPOSE_REGISTRATION_APPROVED = 'registration_approved';
     public const PURPOSE_WORKSHOP_ACTIVATED = 'workshop_activated';
     public const PURPOSE_RECEIPT_REJECTED = 'payment_receipt_rejected';
+    public const PURPOSE_MAINTENANCE_REMINDER = 'maintenance_reminder';
 
     /** purpose => categoría Meta obligatoria (operativa = utility, comercial = marketing). */
     public const PURPOSES = [
@@ -41,6 +42,7 @@ class WhatsAppTemplate extends Model
         self::PURPOSE_REGISTRATION_APPROVED => 'utility',
         self::PURPOSE_WORKSHOP_ACTIVATED => 'utility',
         self::PURPOSE_RECEIPT_REJECTED => 'utility',
+        self::PURPOSE_MAINTENANCE_REMINDER => 'utility',
     ];
 
     public const PURPOSE_LABELS = [
@@ -49,6 +51,7 @@ class WhatsAppTemplate extends Model
         self::PURPOSE_REGISTRATION_APPROVED => 'Registro de taller aprobado (operativa)',
         self::PURPOSE_WORKSHOP_ACTIVATED => 'Taller activado (operativa)',
         self::PURPOSE_RECEIPT_REJECTED => 'Comprobante de pago rechazado (operativa)',
+        self::PURPOSE_MAINTENANCE_REMINDER => 'Recordatorio de mantenimiento al propietario (operativa)',
     ];
 
     protected $table = 'whatsapp_templates';

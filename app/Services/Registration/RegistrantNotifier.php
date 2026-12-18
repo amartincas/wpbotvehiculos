@@ -61,6 +61,21 @@ class RegistrantNotifier
             return self::NOT_WHATSAPP_REGISTRATION;
         }
 
+        return $this->deliverToContact($contact, $context, $text, $purpose, $fields);
+    }
+
+    /**
+     * Misma política (texto libre en la ventana de 24 h; si no, plantilla
+     * aprobada del uso; si no, nada) para un contacto ya determinado por
+     * quien llama (p. ej. el propietario de un recordatorio).
+     *
+     * @param  array<string, string>  $fields
+     */
+    public function deliverToContact(Contact $contact, ConversationContext $context, string $text, string $purpose, array $fields): string
+    {
+        $this->lastMessageId = null;
+        $this->lastFailure = null;
+
         if (WhatsAppSession::canReceiveFreeText($contact->phone)) {
             $message = $this->save($context, $contact, $text);
 

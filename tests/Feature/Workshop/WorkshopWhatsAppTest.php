@@ -208,8 +208,9 @@ describe('propietario', function () {
         $service->register(WorkOrderActor::whatsapp($this->mechanicA), ['plate' => 'ZZZ999', 'services' => [['description' => 'Sin cliente']]]);
     });
 
-    it('registrado: consulta el historial de las órdenes en que fue cliente, de todos los talleres', function () {
-        app(IdentityService::class)->registerOwner(OWNER);
+    it('registrado: consulta el historial de las órdenes en que fue cliente, de todos los talleres, del vehículo que vinculó', function () {
+        $owner = app(IdentityService::class)->registerOwner(OWNER);
+        app(\App\Services\Owner\OwnerVehicleService::class)->link($owner, 'ABC123', 'wamid.test-link');
         $provider = script(
             ScriptedAIProvider::tool(OwnerTools::GET_MY_HISTORY, ['plate' => 'abc 123']),
             ScriptedAIProvider::tool(OwnerTools::LIST_MY_VEHICLES, [], 'call_2'),
@@ -219,15 +220,18 @@ describe('propietario', function () {
         whatsappFrom(OWNER, '¿qué le han hecho a mi carro?');
 
         $tools = collect(end($provider->calls)['messages'])->where('role', 'tool')->map(fn ($m) => json_decode($m['content'], true))->values();
-        $orders = $tools[0]['data']['orders'];
+        $orders = $tools[0]['data']['entries'];
 
         expect(\App\Models\Conversation::where('customer_phone', OWNER)->value('context_key'))->toBe('owner')
             ->and(collect($orders)->pluck('services.0.description')->sort()->values()->all())->toBe(['Aceite en A', 'Frenos en B'])
             ->and(collect($orders)->pluck('workshop')->sort()->values()->all())->toBe(['Taller A', 'Taller B'])
             // Órdenes aún abiertas: el estado va interpretado para no darlas por terminadas.
             ->and(collect($orders)->pluck('status_label')->unique()->values()->all())->toBe(['Abierta'])
+            // Procedencia explícita: órdenes reportadas por talleres.
+            ->and(collect($orders)->pluck('source')->unique()->values()->all())->toBe(['workshop'])
             ->and($provider->calls[0]['messages'][0]['content'])->toContain('una orden «Abierta» es una intervención en curso')
-            ->and($tools[1]['data']['vehicles'])->toBe([['plate' => 'ABC123', 'vehicle' => '']]);
+            ->and($tools[1]['data']['vehicles'])->toBe([['plate' => 'ABC123', 'vehicle' => '']])
+            ->and($tools[1]['data']['suggested_plates'])->toBe([]);
     });
 
     it('no registrado: no tiene tools de historial ni acceso', function () {
@@ -236,7 +240,7 @@ describe('propietario', function () {
         whatsappFrom(OWNER, '¿qué le han hecho a mi carro?');
 
         // Solo las tools del registro de un taller (GuestTools); ninguna de historial.
-        expect(array_column(array_column($provider->calls[0]['tools'], 'function'), 'name'))->toBe([\App\Services\AI\Tools\GuestTools::PROPOSE_REGISTRATION, \App\Services\AI\Tools\GuestTools::SHOW_REGISTRATION])
+        expect(array_column(array_column($provider->calls[0]['tools'], 'function'), 'name'))->toBe([\App\Services\AI\Tools\GuestTools::PROPOSE_REGISTRATION, \App\Services\AI\Tools\GuestTools::SHOW_REGISTRATION, \App\Services\AI\Tools\GuestTools::PROPOSE_OWNER_REGISTRATION])
             ->and($provider->calls[0]['messages'][0]['content'])->toContain('no está registrado');
 
         expect(fn () => app(\App\Services\Workshop\OwnerHistoryService::class)->ownerFor(OWNER))

@@ -82,14 +82,15 @@ function gtToolResults(ScriptedAIProvider $provider): array
 }
 
 describe('disponibilidad', function () {
-    it('el invitado solo tiene proponer y reenviar su registro, sin argumentos de teléfono ni permisos', function () {
+    it('el invitado solo tiene proponer y reenviar su registro y ofrecer el registro como propietario, sin argumentos de teléfono ni permisos', function () {
         $provider = gtScript(ScriptedAIProvider::text('Hola'));
 
         gtMessage(GT_PHONE, 'hola');
 
         $definition = $provider->calls[0]['tools'][0]['function'];
-        expect(gtToolNames($provider))->toBe([GuestTools::PROPOSE_REGISTRATION, GuestTools::SHOW_REGISTRATION])
+        expect(gtToolNames($provider))->toBe([GuestTools::PROPOSE_REGISTRATION, GuestTools::SHOW_REGISTRATION, GuestTools::PROPOSE_OWNER_REGISTRATION])
             ->and((array) $provider->calls[0]['tools'][1]['function']['parameters']['properties'])->toBe([])
+            ->and((array) $provider->calls[0]['tools'][2]['function']['parameters']['properties'])->toBe([])
             ->and(array_keys($definition['parameters']['properties']))->toBe(['workshop_name', 'city', 'person_name'])
             ->and($definition['parameters']['required'])->toBe(['workshop_name', 'city', 'person_name'])
             ->and($definition['parameters']['additionalProperties'])->toBeFalse();

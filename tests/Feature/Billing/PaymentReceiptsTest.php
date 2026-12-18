@@ -369,7 +369,7 @@ describe('aviso de comprobante rechazado', function () {
         $tools = new \App\Services\AI\Tools\GuestTools(PR_PHONE, app(WorkshopRegistrationService::class), app(\App\Services\Registration\RegistrationButtonHandler::class));
 
         expect(array_column(array_column($tools->definitions(), 'function'), 'name'))
-            ->toBe([\App\Services\AI\Tools\GuestTools::PROPOSE_REGISTRATION, \App\Services\AI\Tools\GuestTools::SHOW_REGISTRATION]);
+            ->toBe([\App\Services\AI\Tools\GuestTools::PROPOSE_REGISTRATION, \App\Services\AI\Tools\GuestTools::SHOW_REGISTRATION, \App\Services\AI\Tools\GuestTools::PROPOSE_OWNER_REGISTRATION]);
     });
 });
 

@@ -23,6 +23,13 @@ class AppServiceProvider extends ServiceProvider
             \App\Services\AI\Providers\AIProviderInterface::class,
             fn () => \App\Services\AI\Providers\AIProviderFactory::make()
         );
+
+        // Suscripción de propietarios (modo subscription): todavía no hay
+        // planes, así que nadie tiene una suscripción verificable.
+        $this->app->bind(
+            \App\Services\Owner\OwnerEntitlements::class,
+            \App\Services\Owner\NoOwnerSubscriptions::class
+        );
     }
 
     /**
@@ -30,6 +37,16 @@ class AppServiceProvider extends ServiceProvider
      */
     public function boot(): void
     {
+        // Recordatorios del propietario: el worker existente (queue:work del
+        // runner del servidor) recupera en cada ciclo los vencidos sin enviar.
+        // Sin cron ni scheduler nuevos; la cola no es la única garantía.
+        \Illuminate\Support\Facades\Event::listen(
+            \Illuminate\Queue\Events\Looping::class,
+            function (): void {
+                app(\App\Services\Owner\OwnerReminderService::class)->recoverFromWorker();
+            }
+        );
+
         
         Schema::defaultStringLength(191);
 

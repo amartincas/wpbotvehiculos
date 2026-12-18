@@ -25,6 +25,7 @@ class GuestTools implements AgentTools, DeliversOwnReply
 {
     public const PROPOSE_REGISTRATION = 'propose_workshop_registration';
     public const SHOW_REGISTRATION = 'show_workshop_registration';
+    public const PROPOSE_OWNER_REGISTRATION = 'propose_owner_registration';
 
     /** Únicos argumentos aceptados; cualquier otro (teléfono, estado, permisos…) se descarta. */
     public const FIELDS = ['workshop_name', 'city', 'person_name'];
@@ -36,6 +37,9 @@ class GuestTools implements AgentTools, DeliversOwnReply
 
     /** La vista previa llegó en esta respuesta. */
     private bool $previewDelivered = false;
+
+    /** Esta respuesta pidió enviar el registro como propietario (con su consentimiento). */
+    private bool $ownerRegistrationRequested = false;
 
     public function __construct(
         private readonly string $phone,
@@ -63,6 +67,12 @@ class GuestTools implements AgentTools, DeliversOwnReply
                     'properties' => new \stdClass,
                     'additionalProperties' => false,
                 ]),
+            ToolResult::fn(self::PROPOSE_OWNER_REGISTRATION,
+                'Envía al usuario el registro como PROPIETARIO de vehículo (texto de consentimiento con los botones «Registrarme» y «Cancelar»). NO lo registra: solo el botón registra.', [
+                    'type' => 'object',
+                    'properties' => new \stdClass,
+                    'additionalProperties' => false,
+                ]),
         ];
     }
 
@@ -78,6 +88,11 @@ class GuestTools implements AgentTools, DeliversOwnReply
 - Para corregir, el usuario pulsa «Corregir» y te envía los cambios; entonces vuelve a usar propose_workshop_registration con los TRES datos (los que no cambian, iguales). Si cambia un dato antes de pulsar un botón, también vuelve a proponer: la vista previa anterior deja de valer.
 - Si una tool devuelve un error, explícalo con su mensaje y pide solo lo necesario. Si es pending_exists, informa que ya tiene una solicitud pendiente de revisión y no inicies otra.
 - Fuera del registro de talleres no tienes acceso a registros: no puedes consultar ni modificar datos.
+
+### REGISTRO COMO PROPIETARIO
+- Este número NO está registrado como propietario: no puede consultar historiales ni registrar trabajos. Recibir un informe de un taller no da acceso al historial.
+- Si quiere consultar el historial de su vehículo, registrar mantenimientos o recibir recordatorios, explícale que debe registrarse como propietario y, si acepta, usa propose_owner_registration. El sistema le envía el texto de consentimiento con los botones: esa es la respuesta. Nunca digas que quedó registrado: solo el botón «Registrarme» lo registra.
+- Después de registrarse deberá vincular y confirmar cada vehículo; solo verá las órdenes de talleres en que su número figura como cliente y lo que él registre.
 TXT;
 
         return implode("\n\n", array_filter([$rules, $this->stateSection()]));
@@ -94,6 +109,7 @@ TXT;
         return match ($name) {
             self::PROPOSE_REGISTRATION => $this->propose($args),
             self::SHOW_REGISTRATION => $this->show(),
+            self::PROPOSE_OWNER_REGISTRATION => $this->proposeOwnerRegistration(),
             default => ToolResult::error('unknown_tool', "Tool desconocida: {$name}"),
         };
     }
@@ -140,9 +156,28 @@ TXT;
         return ToolResult::ok(['status' => 'preview_resent', 'message' => 'El sistema reenvía la vista previa con los botones: esa es la respuesta al usuario.']);
     }
 
+    private function proposeOwnerRegistration(): array
+    {
+        $this->ownerRegistrationRequested = true;
+
+        return ToolResult::ok([
+            'status' => 'owner_registration_offer_pending',
+            'registered' => false,
+            'message' => 'El sistema envía el texto de consentimiento con los botones «Registrarme» y «Cancelar»: esa es la respuesta al usuario. No está registrado hasta que pulse «Registrarme».',
+        ]);
+    }
+
     /** Envía la vista previa de la propuesta vigente si esta respuesta la pidió. */
     public function finish(): ?string
     {
+        if ($this->ownerRegistrationRequested) {
+            $this->ownerRegistrationRequested = false;
+
+            if (app(\App\Services\Owner\OwnerRegistrationService::class)->offer($this->phone, \App\Services\Conversations\ConversationContext::guest())) {
+                $this->previewDelivered = true;
+            }
+        }
+
         if ($this->previewNonce === null) {
             return null;
         }
